@@ -1,4 +1,4 @@
-const CACHE = "takeoff-calm-v4";
+const CACHE = "takeoff-calm-v5";
 const CORE = ["/", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", event => {

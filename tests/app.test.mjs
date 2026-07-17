@@ -38,6 +38,22 @@ test("reading library offers offline educational articles", async () => {
   assert.ok(articleCount >= 6, `expected at least six articles, found ${articleCount}`);
 });
 
+test("library spans written, visual and film formats", async () => {
+  const library = await readFile(new URL("../app/library.ts", import.meta.url), "utf8");
+  const component = await readFile(new URL("../app/Library.tsx", import.meta.url), "utf8");
+  const diagrams = await readFile(new URL("../app/Diagrams.tsx", import.meta.url), "utf8");
+  const explainers = await readFile(new URL("../app/Explainers.tsx", import.meta.url), "utf8");
+  assert.match(library, /Landing, step by step/);
+  assert.match(library, /Common worries, honestly answered/);
+  const articleCount = (library.match(/minutes: \d/g) || []).length;
+  assert.ok(articleCount >= 10, `expected at least ten articles, found ${articleCount}`);
+  assert.match(diagrams, /takeoff-profile/);
+  assert.match(diagrams, /Not to scale/i);
+  assert.match(explainers, /scene-captions/);
+  assert.match(component, /NEEDS INTERNET/);
+  assert.match(component, /need an internet connection/);
+});
+
 test("turbulence outlook separates official, report and model sources", async () => {
   const page = await readFile("app/page.tsx", "utf8");
   const route = await readFile("app/api/turbulence/route.ts", "utf8");

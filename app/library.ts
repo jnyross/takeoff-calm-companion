@@ -1,10 +1,13 @@
+export type Section = { heading: string; paragraphs: string[]; figure?: string };
 export type Article = {
   id: string;
   title: string;
   tagline: string;
   minutes: number;
-  sections: { heading: string; paragraphs: string[] }[];
+  sections: Section[];
 };
+export type Explainer = { id: string; title: string; tagline: string; blurb: string };
+export type Film = { title: string; source: string; url: string; blurb: string };
 
 export const articles: Article[] = [
   {
@@ -58,6 +61,7 @@ export const articles: Article[] = [
     sections: [
       {
         heading: "Before the runway",
+        figure: "takeoff-profile",
         paragraphs: [
           "Nothing about a take-off is improvised. Before the aircraft moves, the crew has computed exact performance figures for today's weight, runway, wind and temperature: which flap setting, how much thrust, which speeds. The take-off is then briefed aloud, including exactly what each pilot will do if anything unusual happens.",
           "By the time you feel the aircraft turn onto the runway, the next few minutes have already been decided, spoken out loud and agreed."
@@ -101,6 +105,7 @@ export const articles: Article[] = [
     sections: [
       {
         heading: "Why your senses exaggerate",
+        figure: "pitch-illusion",
         paragraphs: [
           "Your inner ear cannot tell the difference between tilting backwards and accelerating forwards — it simply adds them together. During take-off you get both at once, so a fifteen-degree climb can genuinely feel like forty-five degrees. This is a well-known illusion that pilots are specifically trained to ignore in favour of their instruments.",
           "With no visual horizon — at night, or in cloud — the illusion gets stronger. If the climb feels impossibly steep, that is your inner ear being fooled, not the aircraft misbehaving."
@@ -164,6 +169,7 @@ export const articles: Article[] = [
       },
       {
         heading: "How big are the movements, really?",
+        figure: "turbulence-scale",
         paragraphs: [
           "In ordinary turbulence the aircraft's altitude typically varies by a few feet to a few tens of feet — while your body reports something far more dramatic. Watch the surface of a drink in moderate bumps: it trembles, it does not leap.",
           "None of this can promise you a smooth ride, and \"no reports nearby\" never means \"no bumps\". What it can promise is context: bumpy and unsafe are different things."
@@ -192,6 +198,7 @@ export const articles: Article[] = [
       },
       {
         heading: "How the wing makes lift",
+        figure: "lift-deflection",
         paragraphs: [
           "A wing's shape and angle deflect an enormous mass of air downwards. Push air down, and the air pushes the wing up — the same law of motion that makes a rowing oar work. Every second in flight, the wings of an airliner are throwing tonnes of air toward the ground.",
           "Lift grows rapidly with speed, which is what the take-off roll is for: building the airflow until the wings produce more lift than the aircraft weighs. Lift-off is not a leap; it is the moment the physics tips in your favour and stays there."
@@ -294,5 +301,234 @@ export const articles: Article[] = [
         ]
       }
     ]
+  },
+  {
+    id: "landing",
+    title: "Landing, step by step",
+    tagline: "The descent, the noises on approach, and why firm is fine.",
+    minutes: 5,
+    sections: [
+      {
+        heading: "Planned an hour ahead",
+        paragraphs: [
+          "The descent is not a reaction — it is an appointment. Long before you feel the nose dip, the crew has calculated the exact point to leave cruise so the aircraft can coast down efficiently, briefed the arrival aloud, checked the weather and chosen alternatives in case the picture changes.",
+          "Like the take-off, the landing is decided and spoken out loud before it is flown."
+        ]
+      },
+      {
+        heading: "Coming down",
+        paragraphs: [
+          "For much of the descent the engines sit near idle — the aircraft is gliding down its planned path with power in easy reserve. If it suddenly seems very quiet, that is the plan working, not power being lost.",
+          "A deep rumble with a slight shudder is often the speedbrakes: panels raised on top of the wings to help the aircraft slow down or come down a little quicker when air traffic control asks. Deliberate, controlled, routine."
+        ]
+      },
+      {
+        heading: "Getting dressed for landing",
+        paragraphs: [
+          "Close to the airport the aircraft slows and reshapes itself: flaps extend in stages with whirrs and small pitch changes, and a few miles out the landing gear comes down with a clunk and a noticeable increase in wind noise. The cabin gets louder precisely because everything is going normally.",
+          "Turns on approach are the arrival route or spacing behind other traffic — the aircraft is being fitted into a queue, not hunting for the runway."
+        ]
+      },
+      {
+        heading: "The last minute",
+        paragraphs: [
+          "Over the runway the pilot raises the nose slightly and lets the wheels meet the ground. A firm touchdown is often intentional — on wet or short runways, planting the wheels positively is the correct technique, not a mistake.",
+          "The roar after touchdown is reverse thrust and the spoilers spoiling the wing's lift so the brakes can grip. It is the loudest part of a completely normal arrival."
+        ]
+      },
+      {
+        heading: "If the aircraft climbs away instead",
+        paragraphs: [
+          "Occasionally an aircraft approaches, then powers up and climbs away. This is a go-around: a standard, practised manoeuvre flown because something — spacing, wind, an occupied runway — did not meet the crew's criteria.",
+          "A go-around is not a near-miss. It is the system refusing to accept anything less than a proper approach, and it ends with a calm second circuit and an ordinary landing."
+        ]
+      }
+    ]
+  },
+  {
+    id: "cruise",
+    title: "Cruise, the quiet hours",
+    tagline: "What the crew and autopilot are actually doing up there.",
+    minutes: 3,
+    sections: [
+      {
+        heading: "What the autopilot actually is",
+        paragraphs: [
+          "The autopilot is not a mystery box flying the plane while everyone relaxes. It is a precision tool that holds the path the pilots have programmed and monitored — like cruise control, but supervised continuously by two professionals whose job is to manage it, question it and take over the moment they prefer.",
+          "Automation flies the aircraft smoothly; the pilots fly the situation."
+        ]
+      },
+      {
+        heading: "Why the engine note still changes",
+        paragraphs: [
+          "Even in cruise you will hear small changes: gentle power adjustments, a slow climb to a higher level as fuel burns off and the aircraft gets lighter, a heading change from air traffic control. Each one is an instruction being carried out.",
+          "A gentle bank in the middle of nowhere is almost always a waypoint on the airway — the route was never a perfectly straight line."
+        ]
+      },
+      {
+        heading: "What the pilots are doing",
+        paragraphs: [
+          "Cruise is a rhythm of checks: fuel against the plan at each waypoint, weather ahead, the nearest suitable airports as they slide by, radio handovers between control centres. It is deliberately unexciting — aviation engineered the excitement out on purpose.",
+          "If the seatbelt sign comes on, it usually means the crew has ride reports from aircraft ahead and is being early and cautious, not that something has gone wrong."
+        ]
+      }
+    ]
+  },
+  {
+    id: "worries",
+    title: "Common worries, honestly answered",
+    tagline: "Doors, lightning, 'air pockets', fuel and the other classics.",
+    minutes: 5,
+    sections: [
+      {
+        heading: "Could a door open in flight?",
+        paragraphs: [
+          "No. Cabin doors are plug-type: they are larger than their frames and seal from the inside, so cabin pressure pushes them shut with a force of several tonnes at altitude. No person can overcome that, whatever they do with the handle. The scenario your imagination offers is physically unavailable."
+        ]
+      },
+      {
+        heading: "What about lightning?",
+        paragraphs: [
+          "Airliners are struck by lightning roughly once a year each on average, usually without passengers even being sure it happened. The aircraft's skin conducts the strike around the outside and back into the air; fuel systems are specifically shielded and tested for it.",
+          "Crews still avoid thunderstorms by a wide margin — but for the bumps and hail inside them, not because a strike endangers the aircraft."
+        ]
+      },
+      {
+        heading: "Do 'air pockets' exist?",
+        paragraphs: [
+          "No — there are no holes in the sky, and an aircraft cannot fall into a vacuum, because there isn't one. What that phrase describes is ordinary rising and sinking air, which the aircraft rides through with altitude changes usually measured in feet or tens of feet. The wings never stop flying during a bump."
+        ]
+      },
+      {
+        heading: "The wings are bending!",
+        paragraphs: [
+          "They are supposed to. Wing flex absorbs bumps the way a car's suspension absorbs a rough road — a rigid wing would give a far harsher ride. In certification tests, wings are bent to extremes far beyond anything weather produces, and modern wings can flex by metres before approaching any limit."
+        ]
+      },
+      {
+        heading: "What if both engines failed?",
+        paragraphs: [
+          "Losing both engines is extraordinarily rare — engines have separate fuel, separate systems and separate everything precisely so problems cannot spread. Even one engine failing is a once-in-many-careers event.",
+          "And even then, the aircraft glides under full control for well over a hundred kilometres from cruise, and crews rehearse exactly this in the simulator. The famous cases are famous because the aircraft remained flyable and the training worked."
+        ]
+      },
+      {
+        heading: "Could the fuel run out?",
+        paragraphs: [
+          "Fuel is planned by law, not by hope: enough for the destination, plus an alternate airport, plus contingency, plus a final reserve that must remain untouched. If delays eat into the plan, the crew simply diverts early. Running the tanks low is not a risk that is quietly accepted anywhere in the system."
+        ]
+      },
+      {
+        heading: "What if a pilot is taken ill?",
+        paragraphs: [
+          "There are two pilots precisely so that either one can fly the whole flight alone, and single-pilot operation is a trained, practised procedure. Cabin crew have medical training, many airlines can radio a doctor from the air, and the flight simply lands — usually early, always undramatically."
+        ]
+      }
+    ]
+  },
+  {
+    id: "weather",
+    title: "Weather, and why your flight still goes",
+    tagline: "Wind, rain, storms — and the cold maths of the decision.",
+    minutes: 4,
+    sections: [
+      {
+        heading: "The decision is made coldly",
+        paragraphs: [
+          "Whether a flight departs is not a judgement call made under commercial pressure at the gate. Dispatchers and the captain work from hard numbers — visibility minima, wind limits, runway condition reports — and those limits are legal, published and rehearsed. If today's weather is outside them, the flight waits. If your flight is boarding, the numbers work.",
+          "The schedule never outranks the limits. Delays and cancellations are the proof."
+        ]
+      },
+      {
+        heading: "Wind is the aircraft's element",
+        paragraphs: [
+          "Aircraft live in moving air; wind itself is not a hazard, just a current to fly in. Crosswind landings are demonstrated to published limits during testing, and pilots practise them constantly.",
+          "A wing dipping and rising on a gusty approach is the pilot actively flying — each wobble you feel is a correction already made. Passive passengers feel the gust; the pilot has already answered it."
+        ]
+      },
+      {
+        heading: "Rain, snow and ice",
+        paragraphs: [
+          "Rain does not trouble a jet engine — certification involves drenching them deliberately. On winter mornings, the de-icing spray is a planned procedure with tested fluids and calculated protection times, and runway friction is measured and reported so the crew's landing figures use today's actual surface, not an assumption."
+        ]
+      },
+      {
+        heading: "Thunderstorms are avoided, not braved",
+        paragraphs: [
+          "Every airliner carries weather radar, and crews route around storm cells by miles — with air traffic control expecting and approving the detours. If you can see towering clouds out of the window, the crew saw them on radar long before.",
+          "Holding patterns, reroutes and 'we're just waiting for a slot' announcements are the sound of a system that would rather be late than uncomfortable. A delay is the safety system working in front of you."
+        ]
+      }
+    ]
+  },
+  {
+    id: "atc",
+    title: "The invisible escort",
+    tagline: "Air traffic control, radar and the layers watching your flight.",
+    minutes: 3,
+    sections: [
+      {
+        heading: "Never actually alone",
+        paragraphs: [
+          "From pushback to the arrival gate, your flight is continuously watched and spoken to: ground control, tower, departure, en-route centres, approach — each handing the flight to the next like runners in a relay. There is no stretch of an airline flight where nobody is responsible for it."
+        ]
+      },
+      {
+        heading: "Protected space",
+        paragraphs: [
+          "Controllers keep aircraft apart with formal separation standards — typically several kilometres laterally or a thousand feet vertically — and their radar displays alert them long before those margins are approached. The sky around your aircraft is not shared space; it is reserved.",
+          "If you spot another aircraft out of the window, it is there because the system placed it there, at a distance the system chose."
+        ]
+      },
+      {
+        heading: "The automatic backstop",
+        paragraphs: [
+          "Behind the humans sits TCAS, a system where aircraft electronically talk to each other directly. If two aircraft were ever to get too close, both crews receive coordinated, opposite instructions — one climbs, one descends — automatically and instantly. It is a final layer that is almost never needed, standing behind layers that already work.",
+          "Controllers, like pilots, are licensed professionals with strict training, rest rules and constant oversight. Calm voices are a job requirement."
+        ]
+      }
+    ]
+  }
+];
+
+export const explainers: Explainer[] = [
+  {
+    id: "takeoff-motion",
+    title: "A normal take-off, animated",
+    tagline: "The whole first climb, in half a minute.",
+    blurb: "A slow loop of the first ten minutes: the roll, lift-off, the gear thumps, the deliberate power reduction, the flap whirrs and the settled climb. Angles and positions are illustrative, not to scale — the point is the order, and that every step is planned."
+  },
+  {
+    id: "turbulence-motion",
+    title: "Riding moving air",
+    tagline: "Why bumps feel bigger than they are.",
+    blurb: "Even in bumpy air, an airliner rides inside a narrow ribbon of sky, held there by lift, stability and its crew. The movement your body reports is real — and far smaller than it feels. Illustrative, not to scale."
+  }
+];
+
+export const films: Film[] = [
+  {
+    title: "Mentour Pilot",
+    source: "YouTube channel",
+    url: "https://www.youtube.com/@MentourPilot",
+    blurb: "An airline training captain explains procedures, incidents and why the system is safe — calm, detailed and honest."
+  },
+  {
+    title: "Captain Joe",
+    source: "YouTube channel",
+    url: "https://www.youtube.com/@flywithcaptainjoe",
+    blurb: "Short, friendly explainers of everyday flying: the sounds, the procedures and what the crew is doing right now."
+  },
+  {
+    title: "Flying with Confidence",
+    source: "British Airways programme",
+    url: "https://flyingwithconfidence.com",
+    blurb: "The long-running airline course for nervous flyers, taught by BA pilots and psychologists, with books and courses."
+  },
+  {
+    title: "Fearless Flyer",
+    source: "easyJet programme",
+    url: "https://www.fearlessflyer.easyjet.com",
+    blurb: "easyJet's fear-of-flying programme, with video modules from pilots aimed specifically at anxious passengers."
   }
 ];
