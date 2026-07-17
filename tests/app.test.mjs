@@ -13,6 +13,8 @@ test("takeoff companion includes offline and safety essentials", async () => {
   assert.match(page, /FLIGHT-PATH EST/);
   assert.match(page, /LIVE BANK EST/);
   assert.match(sw, /caches\.open/);
+  assert.match(sw, /path\.startsWith\("\/assets\/"\)/);
+  assert.match(sw, /event\.request\.mode === "navigate"/);
 });
 
 test("live data route and map are present", async () => {
@@ -26,8 +28,9 @@ test("live data route and map are present", async () => {
 test("reading library offers offline educational articles", async () => {
   const page = await readFile(new URL("../app/page.tsx", import.meta.url), "utf8");
   const component = await readFile(new URL("../app/Library.tsx", import.meta.url), "utf8");
-  const library = await readFile(new URL("../app/library.ts", import.meta.url), "utf8");
-  assert.match(page, /<Library \/>/);
+  const library = await readFile(new URL("../app/library-content.ts", import.meta.url), "utf8");
+  assert.match(page, /<Library offlineReady=\{offlineReady\} \/>/);
+  assert.match(component, /once the status above says Offline ready/);
   assert.match(component, /READ WHILE YOU WAIT/);
   assert.match(library, /Why flying is this safe/);
   assert.match(library, /Take-off, step by step/);
@@ -39,7 +42,7 @@ test("reading library offers offline educational articles", async () => {
 });
 
 test("library spans written, visual and film formats", async () => {
-  const library = await readFile(new URL("../app/library.ts", import.meta.url), "utf8");
+  const library = await readFile(new URL("../app/library-content.ts", import.meta.url), "utf8");
   const component = await readFile(new URL("../app/Library.tsx", import.meta.url), "utf8");
   const diagrams = await readFile(new URL("../app/Diagrams.tsx", import.meta.url), "utf8");
   const explainers = await readFile(new URL("../app/Explainers.tsx", import.meta.url), "utf8");

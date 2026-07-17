@@ -36,7 +36,7 @@ function TurbulenceScene() {
       <ul className="scene-captions">
         <li>Moving air lifts and lowers the aircraft a little, like chop under a boat.</li>
         <li>Your inner ear multiplies each movement — the drama is in the sensing.</li>
-        <li>The wings never stop flying. Belt on, shoulders down, exhale slowly.</li>
+        <li>In ordinary turbulence the wings keep producing lift. Belt on, shoulders down, exhale slowly.</li>
       </ul>
     </div>
   );

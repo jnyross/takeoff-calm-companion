@@ -1,4 +1,4 @@
-const CACHE = "takeoff-calm-v5";
+const CACHE = "takeoff-calm-v6";
 const CORE = ["/", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", event => {
@@ -9,7 +9,7 @@ self.addEventListener("install", event => {
     const html = await home.text();
     const assets = [...html.matchAll(/(?:src|href)=["']([^"']+)["']/g)]
       .map(match => match[1])
-      .filter(path => path.startsWith("/_next/") || path === "/manifest.webmanifest" || path === "/icon.svg");
+      .filter(path => path.startsWith("/assets/") || path.startsWith("/_next/") || path === "/manifest.webmanifest" || path === "/icon.svg");
     await cache.addAll([...new Set([...CORE.filter(path => path !== "/"), ...assets])]);
     await self.skipWaiting();
   })());
@@ -28,6 +28,6 @@ self.addEventListener("fetch", event => {
       const copy = response.clone();
       caches.open(CACHE).then(cache => cache.put(event.request, copy));
       return response;
-    }).catch(() => caches.match("/")))
+    }).catch(() => event.request.mode === "navigate" ? caches.match("/") : Response.error()))
   );
 });

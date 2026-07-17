@@ -121,8 +121,8 @@ export const articles: Article[] = [
       {
         heading: "Engine sound changes",
         paragraphs: [
-          "The engine note will change many times in a normal flight: louder for take-off, quieter for the climb reduction, adjusting through level-offs and turns. Every change you hear is a command from the crew or the autothrottle, not the engines struggling.",
-          "Quieter does not mean failing. Most of the time, quieter simply means the hardest work is done."
+          "The engine note changes many times in a normal flight: louder for take-off, quieter for the climb reduction, adjusting through level-offs and turns. Most changes on an otherwise routine flight are commanded by the crew or autothrottle; a sound by itself cannot diagnose what is happening.",
+          "Most of the time, quieter simply means the hardest work is done. If a sound worries you, ask a cabin crew member rather than trying to interpret it alone."
         ]
       },
       {
@@ -144,7 +144,7 @@ export const articles: Article[] = [
   {
     id: "turbulence",
     title: "Turbulence, in honest terms",
-    tagline: "Uncomfortable, yes. A danger to the aircraft, essentially never.",
+    tagline: "Uncomfortable, yes. Built and operated with wide margins.",
     minutes: 4,
     sections: [
       {
@@ -340,7 +340,7 @@ export const articles: Article[] = [
         heading: "If the aircraft climbs away instead",
         paragraphs: [
           "Occasionally an aircraft approaches, then powers up and climbs away. This is a go-around: a standard, practised manoeuvre flown because something — spacing, wind, an occupied runway — did not meet the crew's criteria.",
-          "A go-around is not a near-miss. It is the system refusing to accept anything less than a proper approach, and it ends with a calm second circuit and an ordinary landing."
+          "A go-around is a safety decision, not evidence that the aircraft was out of control. The crew may fly another approach, wait for conditions to improve or divert to another airport."
         ]
       }
     ]
@@ -421,7 +421,7 @@ export const articles: Article[] = [
       {
         heading: "What if a pilot is taken ill?",
         paragraphs: [
-          "There are two pilots precisely so that either one can fly the whole flight alone, and single-pilot operation is a trained, practised procedure. Cabin crew have medical training, many airlines can radio a doctor from the air, and the flight simply lands — usually early, always undramatically."
+          "There are two pilots precisely so that either one can operate the flight if the other becomes unwell, and crews train for that handover. Cabin crew have medical training, many airlines can contact medical support from the air, and the flight can divert so the person receives care."
         ]
       }
     ]
@@ -435,14 +435,14 @@ export const articles: Article[] = [
       {
         heading: "The decision is made coldly",
         paragraphs: [
-          "Whether a flight departs is not a judgement call made under commercial pressure at the gate. Dispatchers and the captain work from hard numbers — visibility minima, wind limits, runway condition reports — and those limits are legal, published and rehearsed. If today's weather is outside them, the flight waits. If your flight is boarding, the numbers work.",
+          "Dispatchers and the captain work from hard numbers — visibility minima, wind limits and runway condition reports — using legal and published limits. Boarding means the available information was acceptable at that stage; crews keep reassessing and can still delay, return or divert if conditions change.",
           "The schedule never outranks the limits. Delays and cancellations are the proof."
         ]
       },
       {
         heading: "Wind is the aircraft's element",
         paragraphs: [
-          "Aircraft live in moving air; wind itself is not a hazard, just a current to fly in. Crosswind landings are demonstrated to published limits during testing, and pilots practise them constantly.",
+          "Aircraft are designed to operate in moving air, and steady wind is not automatically hazardous. Crews calculate wind components against aircraft, runway and operator limits, and pilots regularly practise crosswind landings.",
           "A wing dipping and rising on a gusty approach is the pilot actively flying — each wobble you feel is a correction already made. Passive passengers feel the gust; the pilot has already answered it."
         ]
       },

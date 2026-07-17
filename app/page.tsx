@@ -364,7 +364,7 @@ export default function TakeoffCompanion() {
       <p className="sensor-note">{sensorMessage}</p>
       {relativeAltitude != null && <p className="relative">Relative climb since calibration: <strong>{Math.round(relativeAltitude)} ft</strong></p>}
 
-      <Library />
+      <Library offlineReady={offlineReady} />
 
       <section className="live-panel">
         <div className="live-heading">
