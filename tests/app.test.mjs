@@ -1,0 +1,34 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+
+test("takeoff companion includes offline and safety essentials", async () => {
+  const page = await readFile(new URL("../app/page.tsx", import.meta.url), "utf8");
+  const sw = await readFile(new URL("../public/sw.js", import.meta.url), "utf8");
+  assert.match(page, /Reassurance aid—not a flight instrument/);
+  assert.match(page, /GPS and ADS-B speed are ground speed/);
+  assert.match(page, /requestPermission/);
+  assert.match(page, /watchPosition/);
+  assert.match(page, /10-minute companion/);
+  assert.match(page, /FLIGHT-PATH EST/);
+  assert.match(page, /LIVE BANK EST/);
+  assert.match(sw, /caches\.open/);
+});
+
+test("live data route and map are present", async () => {
+  const route = await readFile(new URL("../app/api/flight/route.ts", import.meta.url), "utf8");
+  const map = await readFile(new URL("../app/FlightMap.tsx", import.meta.url), "utf8");
+  assert.match(route, /api\.adsb\.lol\/v2\/callsign/);
+  assert.match(route, /groundSpeedKt/);
+  assert.match(map, /OpenStreetMap/);
+});
+
+test("turbulence outlook separates official, report and model sources", async () => {
+  const page = await readFile("app/page.tsx", "utf8");
+  const route = await readFile("app/api/turbulence/route.ts", "utf8");
+  assert.match(page, /LIVE TURBULENCE OUTLOOK/);
+  assert.match(page, /does not invent an EDR value/);
+  assert.match(route, /aviationweather\.gov\/api\/data\/isigmet/);
+  assert.match(route, /aviationweather\.gov\/api\/data\/pirep/);
+  assert.match(route, /api\.open-meteo\.com/);
+});

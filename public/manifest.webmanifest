@@ -1,0 +1,13 @@
+{
+  "name": "Takeoff Calm Companion",
+  "short_name": "Takeoff Calm",
+  "description": "An offline-first reassurance companion for nervous flyers.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#06131f",
+  "theme_color": "#071522",
+  "orientation": "portrait-primary",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
