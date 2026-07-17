@@ -66,6 +66,23 @@ button.primary { background: var(--calm); color: #052019; border-color: transpar
 button:disabled { opacity: .42; cursor: not-allowed; }
 .sensor-note, .relative { color: var(--muted); font-size: 12px; line-height: 1.45; text-align: center; margin: 10px 10px 0; }
 .relative strong { color: var(--calm-2); }
+.library { margin-top: 24px; padding: 18px; background: rgba(13,32,48,.78); border: 1px solid var(--line); border-radius: 20px; }
+.library-intro { margin: 10px 2px 14px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.library-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 9px; }
+.library-card { display: grid; gap: 6px; align-content: start; min-height: 0; padding: 13px; text-align: left; background: rgba(5,20,31,.45); border: 1px solid var(--line); border-radius: 14px; font-weight: 500; }
+.library-card strong { font-size: 14px; line-height: 1.25; letter-spacing: -.01em; }
+.library-card small { color: #7f96a1; font-size: 10px; line-height: 1.4; font-weight: 500; }
+.library-minutes { color: var(--calm); font-size: 9px; letter-spacing: .08em; text-transform: uppercase; font-weight: 700; }
+.reader { position: fixed; inset: 0; z-index: 1200; background: rgba(3,10,16,.72); }
+.reader-panel { display: flex; flex-direction: column; height: 100%; width: min(680px, 100%); margin: 0 auto; background: linear-gradient(180deg, #0b1f2f 0%, var(--bg) 30%); border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
+.reader-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: max(16px, env(safe-area-inset-top)) 18px 14px; border-bottom: 1px solid var(--line); }
+.reader-head h2 { margin: 0; font-size: 20px; line-height: 1.15; letter-spacing: -.02em; }
+.reader-close { flex: 0 0 auto; min-height: 42px; min-width: 42px; padding: 8px; border-radius: 12px; }
+.reader-body { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 4px 18px max(28px, env(safe-area-inset-bottom)); }
+.reader-body h3 { margin: 22px 0 8px; font-size: 15px; color: var(--calm-2); }
+.reader-body p { margin: 0 0 12px; color: #d7e2e6; font-size: 15px; line-height: 1.62; }
+.reader-nav { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 26px; padding-top: 16px; border-top: 1px solid var(--line); }
+.reader-nav button { font-size: 12px; line-height: 1.3; }
 .live-panel { margin-top: 24px; padding: 18px; background: rgba(13,32,48,.78); border: 1px solid var(--line); border-radius: 20px; }
 .live-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .live-heading h2 { margin: 0; }

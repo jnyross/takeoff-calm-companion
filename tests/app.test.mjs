@@ -23,6 +23,21 @@ test("live data route and map are present", async () => {
   assert.match(map, /OpenStreetMap/);
 });
 
+test("reading library offers offline educational articles", async () => {
+  const page = await readFile(new URL("../app/page.tsx", import.meta.url), "utf8");
+  const component = await readFile(new URL("../app/Library.tsx", import.meta.url), "utf8");
+  const library = await readFile(new URL("../app/library.ts", import.meta.url), "utf8");
+  assert.match(page, /<Library \/>/);
+  assert.match(component, /READ WHILE YOU WAIT/);
+  assert.match(library, /Why flying is this safe/);
+  assert.match(library, /Take-off, step by step/);
+  assert.match(library, /Turbulence, in honest terms/);
+  assert.match(library, /this app will not pretend otherwise/);
+  assert.match(library, /None of this can promise you a smooth ride/);
+  const articleCount = (library.match(/minutes: \d/g) || []).length;
+  assert.ok(articleCount >= 6, `expected at least six articles, found ${articleCount}`);
+});
+
 test("turbulence outlook separates official, report and model sources", async () => {
   const page = await readFile("app/page.tsx", "utf8");
   const route = await readFile("app/api/turbulence/route.ts", "utf8");

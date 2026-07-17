@@ -2,6 +2,7 @@
 
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Library from "./Library";
 
 type SensorValue = { value: number | null; quality: "good" | "weak" | "none"; updatedAt: number | null };
 type OrientationPermissionEvent = typeof DeviceOrientationEvent & { requestPermission?: () => Promise<"granted" | "denied"> };
@@ -362,6 +363,8 @@ export default function TakeoffCompanion() {
 
       <p className="sensor-note">{sensorMessage}</p>
       {relativeAltitude != null && <p className="relative">Relative climb since calibration: <strong>{Math.round(relativeAltitude)} ft</strong></p>}
+
+      <Library />
 
       <section className="live-panel">
         <div className="live-heading">
