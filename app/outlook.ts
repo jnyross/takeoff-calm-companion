@@ -26,6 +26,7 @@ export function modelSignal(readings: Readings): Signal | null {
   return convective || (shear ?? 0) >= 6 ? "elevated" : mixed ? "some" : "lower";
 }
 
+// The latest that displayed evidence can last. The API also knows about evidence that has not started yet.
 export function evidenceExpiry(data: {
   generatedAt: number; model: Readings | null; reports: { age: string }[]; advisories: { validTo: string }[];
 }) {
@@ -50,7 +51,9 @@ const PRESSURE_LEVELS = [
   { hpa: 925, feet: 2600 }, { hpa: 1000, feet: 360 }
 ];
 
-export function nearestPressureLevels(altitudeFt: number) {
+// Without an altitude there is no layer to choose, so no upper-air wind can describe the aircraft.
+export function nearestPressureLevels(altitudeFt: number | null) {
+  if (altitudeFt == null) return [];
   const sorted = [...PRESSURE_LEVELS].sort((a, b) => Math.abs(a.feet - altitudeFt) - Math.abs(b.feet - altitudeFt));
   return sorted.slice(0, 2).sort((a, b) => a.feet - b.feet);
 }

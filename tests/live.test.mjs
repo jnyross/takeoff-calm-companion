@@ -351,7 +351,8 @@ async function mount(t) {
     flight: () => Response.json({ callsign: "BAW584", lat: 35, lon: 2, altitudeFt: 30500, groundSpeedKt: 360, seenSeconds: 0, receivedAt: Date.now() }),
     outlook: () => Response.json({ ...severe, message: "Recent report" })
   };
-  const fetch = t.mock.method(globalThis, "fetch", async url => url.startsWith("/api/flight?") ? api.flight() : api.outlook());
+  const fetch = t.mock.method(globalThis, "fetch", async url => url.startsWith("/api/flight?") ? api.flight(url)
+    : url.startsWith("/api/") ? api.outlook(url) : api.upstream(url));
   await act(async () => root.render(createElement(Page)));
   const find = selector => document.querySelector(selector);
   const toggle = () => act(async () => find(".live-controls button").click());
@@ -660,4 +661,269 @@ test("offline and lost aircraft clear ADS-B and weather until a new flight fix",
   await act(async () => timers.get(8000)());
   assert.equal(badge(), "Unavailable");
   assert.equal(find(".network-state").textContent, "Not connected");
+});
+
+const enclosing = [[-5, 30], [9, 30], [9, 40], [-5, 40], [-5, 30]];
+function sigmet(hazard, from, to) {
+  const { features: [feature] } = polygon(enclosing);
+  return { ...feature, properties: { hazard, validTimeFrom: from, validTimeTo: to } };
+}
+const collection = (...features) => ({ type: "FeatureCollection", features });
+const upstream = ({ model, reports, advisories }) => url => {
+  const data = url.includes("isigmet") ? advisories : url.includes("pirep") ? reports : model;
+  return data === undefined ? new Response(null, { status: 503 }) : Response.json(data);
+};
+
+test("a source that starts to matter later limits the outlook even while it is unavailable", async t => {
+  const start = Date.UTC(2026, 0, 1, 12, 59, 50);
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const s = start / 1000;
+  const model = { hourly: { time: [s - 3590, s + 10], cape: [0, 0] } };
+  const ride = (tbInt1, obsTime) => ({ tbInt1, lat: 35, lon: 2, obsTime });
+  const soon = sigmet("TURB", s + 10, s + 3600);
+  for (const [name, sources, later] of [
+    ["advisory beside the model", { model, advisories: collection(soon) }, "elevated"],
+    ["advisory beside an empty report list", { reports: [], advisories: collection(soon) }, "elevated"],
+    ["advisory beside active icing", { reports: [], advisories: collection(soon, sigmet("ICE", s - 60, s + 3600)) }, "elevated"],
+    ["report beside the model", { model, reports: [ride("SEV", s + 310)] }, "elevated"],
+    ["report beside a smooth report", { reports: [ride("NEG", s), ride("SEV", s + 310)] }, "elevated"],
+    ["forecast that starts next hour", { reports: [], model: { hourly: { time: [s + 10], weather_code: [95] } } }, "some"],
+    ["forecast without a reading this hour", { reports: [], model: { hourly: { time: [s - 3590, s + 10], weather_code: [null, 95] } } }, "some"]
+  ]) {
+    now = start;
+    const response = await weather(t, sources);
+    const data = await response.json();
+    assert.equal(data.signal, "lower", name);
+    assert.equal(data.expiresAt, start + 10000, name);
+    assert.match(response.headers.get("cache-control"), /max-age=10, s-maxage=10, must-revalidate/, name);
+    now = start + 9999;
+    const before = await weather(t, sources);
+    assert.equal((await before.json()).signal, "lower", name);
+    assert.equal(before.headers.get("cache-control"), "no-store", name);
+    now = start + 10000;
+    assert.equal((await (await weather(t, sources)).json()).signal, later, name);
+  }
+  now = start;
+  assert.equal((await weather(t, { advisories: collection(soon) })).status, 503);
+});
+
+test("identical inputs always give the same answer until the outlook expires", async t => {
+  const start = Date.UTC(2026, 0, 1, 12, 59, 0);
+  let now = start;
+  let sources;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "fetch", url => upstream(sources)(url));
+  let seed = 7;
+  const pick = values => values[(seed = seed * 48271 % 2147483647) % values.length];
+  const list = make => Array.from({ length: pick([0, 1, 2, 3]) }, make);
+  const s = start / 1000;
+  const offsets = [-7200, -30, 0, 7, 20, 60, 90, 119, 600];
+  const ask = async at => {
+    now = at;
+    const data = await (await GET(request)).json();
+    return { expiresAt: data.expiresAt, answer: JSON.stringify([data.signal, data.availability, data.model, data.reports, data.advisories]) };
+  };
+  let checked = 0;
+  for (let i = 0; i < 400; i++) {
+    sources = {
+      model: pick([undefined, { hourly: {
+        time: pick([[s - 3540, s + 60], [s + 60, s + 3660]]), cape: [pick([null, 0, 600]), 0], weather_code: [pick([null, 0]), pick([0, 95])]
+      } }]),
+      reports: pick([undefined, list(() => ({
+        tbInt1: pick(["NEG", "MOD", "SEV"]), obsTime: s + pick([0, 300, -10800]) + pick(offsets), lat: pick([35, 35, 60, 999]), lon: 2
+      }))]),
+      advisories: pick([undefined, collection(...list(() => {
+        const from = pick(offsets);
+        const advisory = sigmet(pick(["TURB", "TS", "ICE"]), s + from, s + from + pick([15, 40, 3600]));
+        return pick([advisory, advisory, { ...advisory, geometry: null }]);
+      }))])
+    };
+    const first = await ask(start);
+    if (!first.expiresAt) continue;
+    assert.ok(first.expiresAt > start && first.expiresAt <= start + 120000);
+    // Every boundary in these inputs falls on a whole second. Always include the last one before expiry.
+    for (let at = first.expiresAt - 1000; at > start; at -= 7000) {
+      assert.equal((await ask(at)).answer, first.answer, JSON.stringify({ at: at - start, sources }));
+      checked++;
+    }
+  }
+  assert.ok(checked > 500, `only ${checked} later moments were checked`);
+});
+
+test("an unreadable hazard or report cannot leave its milder neighbours as an all-clear", async t => {
+  const s = Math.floor(Date.now() / 1000);
+  const ice = sigmet("ICE", s - 60, s + 3600);
+  const unplaced = hazard => ({ ...sigmet(hazard, s - 60, s + 3600), geometry: { type: "Polygon", coordinates: [[[10, 30]]] } });
+  const ride = (tbInt1, other) => ({ tbInt1, lat: 35, lon: 2, obsTime: s, ...other });
+  for (const [sources, signal] of [
+    [{ advisories: collection(ice, unplaced("TURB")) }, null],
+    [{ advisories: collection(ice, unplaced("ICE")) }, "lower"],
+    [{ advisories: collection(unplaced("TURB"), sigmet("TS", s - 60, s + 3600)) }, "elevated"],
+    [{ reports: [ride("NEG"), ride("SEV", { lat: 999 })] }, null],
+    [{ reports: [ride("NEG"), ride("SEV", { obsTime: "soon" })] }, null],
+    [{ reports: [ride("NEG"), ride("NEG", { lat: 999 })] }, "lower"],
+    [{ reports: [ride("SEV"), ride("MOD", { lat: 999 })] }, "elevated"],
+    [{ reports: [ride("NEG"), ride("SEV", { lat: 999, obsTime: s - 10801 })] }, "lower"]
+  ]) {
+    const response = await weather(t, sources);
+    assert.equal((await response.json()).signal, signal, JSON.stringify(sources));
+    assert.equal(response.status, signal === null ? 503 : 200);
+  }
+});
+
+test("without an altitude no forecast layer is assumed, and other evidence still counts", async t => {
+  const wind = { hourly: {
+    wind_speed_300hPa: [0], wind_direction_300hPa: [90], wind_speed_250hPa: [0], wind_direction_250hPa: [90],
+    wind_speed_1000hPa: [10], wind_direction_1000hPa: [90], wind_speed_925hPa: [25], wind_direction_925hPa: [270]
+  } };
+  const query = altitude => new NextRequest(`https://example.test/api/turbulence?lat=35&lon=2${altitude}`);
+  assert.equal((await weather(t, { model: wind }, query(""))).status, 503);
+  const convection = await (await weather(t, { model: { hourly: { ...wind.hourly, cape: [600] } } }, query(""))).json();
+  assert.deepEqual([convection.signal, convection.model.shearKtPer1000Ft, convection.model.levels, convection.position.altitudeFt],
+    ["some", null, [], null]);
+  const reported = await (await weather(t, { model: wind, reports: [{ tbInt1: "SEV" }] }, query(""))).json();
+  assert.equal(reported.signal, "elevated");
+  assert.equal(reported.availability.model, false);
+  const zero = await (await weather(t, { model: wind }, query("&altitudeFt=0"))).json();
+  assert.deepEqual([zero.model.signal, zero.model.levels], ["elevated", [1000, 925]]);
+  const fetch = t.mock.method(globalThis, "fetch", () => Response.json({}));
+  assert.equal((await GET(query("&altitudeFt="))).status, 400);
+  assert.equal(fetch.mock.callCount(), 0);
+  await GET(query(""));
+  assert.doesNotMatch(String(fetch.mock.calls[0].arguments[0]), /hPa/);
+});
+
+// Mount the page on the real API handlers, with only the providers simulated.
+async function live(t, start) {
+  const state = { now: start, sources: {}, aircraft: { flight: "BAW584", lat: 35, lon: 2, gs: 0, alt_baro: 30500, seen_pos: 0 } };
+  t.mock.method(Date, "now", () => state.now);
+  const page = await mount(t);
+  const query = url => new NextRequest("https://example.test" + url);
+  page.api.flight = url => flight(query(url));
+  page.api.outlook = url => GET(query(url));
+  page.api.upstream = url => url.includes("adsb.lol")
+    ? Response.json({ now: state.now / 1000, ac: [state.aircraft] }) : upstream(state.sources)(url);
+  const lookups = () => page.fetch.mock.calls.map(call => String(call.arguments[0])).filter(url => url.startsWith("/api/turbulence"));
+  return { ...page, state, lookups, poll: () => act(async () => page.timers.get(8000)()) };
+}
+
+for (const icing of [false, true]) {
+  test(`the page drops a lower signal when a known advisory starts, ${icing ? "with" : "without"} another active one`, async t => {
+    const start = Date.UTC(2026, 0, 1, 12, 30);
+    const s = start / 1000;
+    const { api, state, toggle, refresh, badge, find, poll } = await live(t, start);
+    const expire = captureTimeouts();
+    state.sources = {
+      model: { hourly: { time: [s - 1800], cape: [0] } },
+      advisories: collection(sigmet("TURB", s + 10, s + 3600), ...(icing ? [sigmet("ICE", s - 60, s + 3600)] : []))
+    };
+    const real = api.outlook;
+    let old;
+    api.outlook = async url => { const response = await real(url); old = response.clone(); return response; };
+    await toggle();
+    assert.equal(badge(), "lower signal");
+    for (const second of [8, 9.999]) {
+      state.now = start + second * 1000;
+      await poll();
+      await expire();
+      assert.equal(badge(), "lower signal");
+    }
+    state.now = start + 10000;
+    await expire();
+    assert.equal(badge(), "Unavailable");
+    assert.doesNotMatch(find(".turbulence-panel").textContent, /Updated|None nearby/);
+    api.outlook = () => old;
+    await refresh();
+    assert.equal(badge(), "Unavailable");
+    api.outlook = real;
+    await refresh();
+    assert.equal(badge(), "elevated signal");
+    assert.match(find(".source-grid").textContent, /TURB · 0 km/);
+  });
+}
+
+test("ground and missing altitudes show no upper-air signal, while zero and geometric altitudes do", async t => {
+  const start = Date.UTC(2026, 0, 1, 12, 30);
+  const { state, toggle, badge, find, lookups } = await live(t, start);
+  const hourly = { time: [start / 1000 - 1800] };
+  for (const [hpa, speed, direction] of [[300, 0, 90], [250, 0, 90], [1000, 10, 90], [925, 25, 270]]) {
+    hourly[`wind_speed_${hpa}hPa`] = [speed];
+    hourly[`wind_direction_${hpa}hPa`] = [direction];
+  }
+  state.sources = { model: { hourly } };
+  const aircraft = state.aircraft;
+  for (const [altitude, expected] of [
+    [{ alt_baro: "ground" }, "Unavailable"], [{ alt_baro: undefined }, "Unavailable"],
+    [{ alt_baro: 0 }, "some signal"], [{ alt_baro: undefined, alt_geom: 30500 }, "lower signal"]
+  ]) {
+    state.aircraft = { ...aircraft, ...altitude };
+    await toggle();
+    const known = expected !== "Unavailable";
+    assert.equal(badge(), expected, JSON.stringify(altitude));
+    assert.equal(/altitudeFt=/.test(lookups().at(-1)), known);
+    assert.equal(/shear near FL/.test(find(".source-grid").textContent), known);
+    const metric = [...document.querySelectorAll(".metric")].find(node => node.textContent.startsWith("Altitude")).textContent;
+    assert.match(metric, known ? /Live/ : /Unavailable—ft · NOT REPORTED/);
+    assert.equal(find(".network-state").textContent, "Connected");
+    await toggle();
+  }
+  state.aircraft = { ...aircraft, alt_baro: "ground" };
+  state.sources = { model: { hourly: { ...hourly, cape: [0] } } };
+  await toggle();
+  assert.equal(badge(), "lower signal");
+  assert.match(find(".source-grid").textContent, /No aircraft altitude, so upper-air wind is not checked/);
+});
+
+test("a changed forecast layer or a jump in position replaces the outlook, an ordinary poll does not", async t => {
+  const { state, toggle, poll, lookups } = await live(t, Date.UTC(2026, 0, 1, 12, 30));
+  state.sources = { reports: [] };
+  const aircraft = state.aircraft;
+  await toggle();
+  let expected = 1;
+  for (const [change, extra] of [
+    [{ lat: 35.02, alt_baro: 30600 }, 0], [{ alt_baro: 5000 }, 1], [{ alt_baro: 5100 }, 0],
+    [{ alt_baro: "ground" }, 1], [{ alt_baro: "ground", lat: 36 }, 1], [{ alt_baro: "ground", lat: 36.01 }, 0]
+  ]) {
+    state.now += 8000;
+    state.aircraft = { ...aircraft, ...change };
+    await poll();
+    expected += extra;
+    assert.equal(lookups().length, expected, JSON.stringify(change));
+  }
+});
+
+test("a sleeping phone or a slow phone clock cannot keep an expired signal", async t => {
+  const start = Date.UTC(2026, 0, 1, 12, 30);
+  const { api, state, toggle, refresh, badge, network } = await live(t, start);
+  const expire = captureTimeouts();
+  state.sources = { reports: [] };
+  await toggle();
+  assert.equal(badge(), "lower signal");
+  // Paused timers never fire here, so only waking can clear the page.
+  state.now = start + 121000;
+  await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")); });
+  assert.equal(badge(), "Unavailable");
+  await network("online");
+  assert.equal(badge(), "lower signal");
+  // The server is 60 s ahead and a shared cache held the reply for 20 s, so 40 s remain.
+  const real = api.outlook;
+  api.outlook = async url => {
+    const phone = state.now;
+    state.now += 60000;
+    const data = await (await real(url)).json();
+    state.now = phone;
+    data.generatedAt -= 20000;
+    data.expiresAt = data.generatedAt + 60000;
+    return Response.json(data, { headers: { age: "20" } });
+  };
+  await refresh();
+  assert.equal(badge(), "lower signal");
+  const asked = state.now;
+  state.now = asked + 39000;
+  await expire();
+  assert.equal(badge(), "lower signal");
+  state.now = asked + 40000;
+  await expire();
+  assert.equal(badge(), "Unavailable");
 });

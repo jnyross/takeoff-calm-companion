@@ -2,6 +2,7 @@
 
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { haversineKm } from "./api/turbulence/geometry";
 import Library from "./Library";
 import { MAX_AGE_MS, normaliseCallsign, positionAgeMs, usable, validAltitude, validPoint } from "./live";
 import {
@@ -31,7 +32,7 @@ type TurbulenceOutlook = {
   message: string;
   generatedAt: number;
   expiresAt: number;
-  position: MapPoint & { altitudeFt: number };
+  position: MapPoint & { altitudeFt: number | null };
   model: null | (Readings & { signal: Signal; levels: number[]; note: string });
   reports: Array<{ intensity: string; altitudeFt: number | null; distanceKm: number | null; age: string }>;
   advisories: Array<{ hazard: string; name: string; validTo: string; distanceKm: number | null }>;
@@ -44,6 +45,32 @@ function currentFix(flight: LiveFlight | null, callsign: string) {
     && positionAgeMs(flight.seenSeconds, flight.receivedAt) < MAX_AGE_MS;
 }
 
+// The weather was looked up for one fix. A different forecast layer or a jump in position needs a new lookup.
+function outgrown(queried: LiveFlight | null, latest: LiveFlight) {
+  const layer = (flight: LiveFlight) => nearestPressureLevels(flight.altitudeFt).map(level => level.hpa).join();
+  return queried != null && (layer(queried) !== layer(latest) || haversineKm(queried, latest) > 50);
+}
+
+// Phones pause timers while asleep, so check the clock again on waking.
+function atDeadline(deadline: number, expire: () => void) {
+  const timer = window.setTimeout(expire, Math.max(0, Math.ceil(deadline - Date.now())));
+  const wake = () => { if (Date.now() >= deadline) expire(); };
+  document.addEventListener("visibilitychange", wake);
+  return () => {
+    window.clearTimeout(timer);
+    document.removeEventListener("visibilitychange", wake);
+  };
+}
+
+// How far this phone's clock could be behind the server's, given when it asked and how long a cache held the reply.
+function clockLag(serverTime: number, askedAt: number, response: Response) {
+  return Math.max(0, serverTime + (Number(response.headers.get("age")) || 0) * 1000 - askedAt);
+}
+
+function fixDeadline(flight: LiveFlight) {
+  return Date.now() + MAX_AGE_MS - positionAgeMs(flight.seenSeconds, flight.receivedAt);
+}
+
 function currentOutlook(data: TurbulenceOutlook | null, flight: LiveFlight) {
   const now = Date.now();
   if (!data?.availability || !usable(data) || data.version !== OUTLOOK_VERSION
@@ -52,7 +79,7 @@ function currentOutlook(data: TurbulenceOutlook | null, flight: LiveFlight) {
     || typeof data.message !== "string" || !data.message.trim()) return false;
   const { position, availability, reports, advisories, model } = data;
   if (!position || position.lat !== flight.lat || position.lon !== flight.lon
-    || position.altitudeFt !== (flight.altitudeFt ?? 30000)) return false;
+    || position.altitudeFt !== flight.altitudeFt) return false;
   const flags = [availability.model, availability.reports, availability.advisories];
   if (!flags.every(flag => typeof flag === "boolean") || !flags.some(Boolean)) return false;
   const nonNegative = (n: number) => Number.isFinite(n) && n >= 0;
@@ -61,9 +88,10 @@ function currentOutlook(data: TurbulenceOutlook | null, flight: LiveFlight) {
   if (!Array.isArray(advisories) || (!availability.advisories && advisories.length)
     || advisories.some(a => !usable(a) || !rideHazard(a.hazard) || (a.distanceKm != null && !nonNegative(a.distanceKm)))) return false;
   if (availability.model) {
-    const levels = nearestPressureLevels(flight.altitudeFt ?? 30000);
+    const levels = nearestPressureLevels(flight.altitudeFt);
     if (!usable(model) || !model.signal || model.signal !== modelSignal(model)
-      || !Array.isArray(model.levels) || model.levels.length !== 2
+      || !Array.isArray(model.levels) || model.levels.length !== levels.length
+      || (!levels.length && model.shearKtPer1000Ft != null)
       || !levels.every((level, i) => level.hpa === model.levels[i])) return false;
   } else if (model != null) return false;
   return data.expiresAt <= evidenceExpiry(data) && data.signal === comfortSignal(model?.signal, reports, advisories);
@@ -126,6 +154,7 @@ export default function TakeoffCompanion() {
   const flightRequest = useRef<AbortController | null>(null);
   const outlookRequest = useRef<AbortController | null>(null);
   const turbulenceFlight = useRef<LiveFlight | null>(null);
+  const queriedFlight = useRef<LiveFlight | null>(null);
   const previousLive = useRef<{ trackDeg: number; groundSpeedKt: number; receivedAt: number } | null>(null);
   const baseAltitude = useRef<number | null>(null);
   const previousPosition = useRef<{ lat: number; lon: number; time: number } | null>(null);
@@ -216,6 +245,7 @@ export default function TakeoffCompanion() {
     outlookRequest.current?.abort();
     previousLive.current = null;
     turbulenceFlight.current = null;
+    queriedFlight.current = null;
     setLiveFlight(null);
     setTrackPoints([]);
     setExternalStatus(reason);
@@ -230,20 +260,18 @@ export default function TakeoffCompanion() {
 
   useEffect(() => {
     if (!liveFlight) return;
-    const remaining = MAX_AGE_MS - positionAgeMs(liveFlight.seenSeconds, liveFlight.receivedAt);
-    const timer = window.setTimeout(() => {
+    return atDeadline(fixDeadline(liveFlight), () => {
       if (turbulenceFlight.current === liveFlight) clearLive("Waiting for a current aircraft position.");
-    }, Math.max(0, remaining));
-    return () => window.clearTimeout(timer);
+    });
   }, [liveFlight, clearLive]);
 
   useEffect(() => {
     if (typeof outlook === "string") return;
-    const timer = window.setTimeout(() => {
+    return atDeadline(outlook.expiresAt, () => {
       setOutlook(current => current === outlook ? "Unavailable" : current);
-    }, Math.max(0, outlook.expiresAt - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [outlook]);
+    });
+    // Each aircraft poll also checks the clock, in case waking did not change the page's visibility.
+  }, [outlook, liveFlight]);
 
   const updateTurbulence = useCallback(async function refreshOutlook() {
     const flight = turbulenceFlight.current;
@@ -255,25 +283,31 @@ export default function TakeoffCompanion() {
     outlookRequest.current?.abort();
     const request = new AbortController();
     outlookRequest.current = request;
+    queriedFlight.current = flight;
+    const askedAt = Date.now();
     setOutlook("Checking");
     // A newer aircraft poll must not extend the position used by this request or its result.
-    const remaining = MAX_AGE_MS - positionAgeMs(flight.seenSeconds, flight.receivedAt);
-    const timer = window.setTimeout(() => {
+    const deadline = fixDeadline(flight);
+    const cancel = atDeadline(deadline, () => {
       if (!request.signal.aborted) void refreshOutlook();
-    }, Math.max(0, Math.ceil(remaining)));
-    request.signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
+    });
+    request.signal.addEventListener("abort", cancel, { once: true });
     try {
       const params = new URLSearchParams({
         lat: flight.lat.toString(),
         lon: flight.lon.toString(),
-        altitudeFt: (flight.altitudeFt ?? 30000).toString(),
         v: String(OUTLOOK_VERSION)
       });
+      if (flight.altitudeFt != null) params.set("altitudeFt", flight.altitudeFt.toString());
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(10000)]);
       const response = await fetch(`/api/turbulence?${params}`, { cache: "no-store", signal });
       const data = await response.json();
       if (request.signal.aborted) return;
-      setOutlook(response.ok && !signal.aborted && currentFix(flight, callsign) && currentOutlook(data, flight) ? data : "Unavailable");
+      if (!response.ok || signal.aborted || !currentFix(flight, callsign) || !currentOutlook(data, flight)) {
+        setOutlook("Unavailable");
+        return;
+      }
+      setOutlook({ ...data, expiresAt: Math.min(data.expiresAt - clockLag(data.generatedAt, askedAt, response), deadline) });
     } catch {
       if (!request.signal.aborted) setOutlook("Unavailable");
     }
@@ -283,6 +317,7 @@ export default function TakeoffCompanion() {
     flightRequest.current?.abort();
     const request = new AbortController();
     flightRequest.current = request;
+    const askedAt = Date.now();
     try {
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(7000)]);
       const response = await fetch(`/api/flight?callsign=${encodeURIComponent(callsign)}&v=${OUTLOOK_VERSION}`, { cache: "no-store", signal });
@@ -310,14 +345,17 @@ export default function TakeoffCompanion() {
       if (typeof data.trackDeg === "number" && groundSpeedKt) {
         previousLive.current = { trackDeg: data.trackDeg, groundSpeedKt, receivedAt: data.receivedAt };
       }
-      const next: LiveFlight = { ...data, groundSpeedKt, verticalRateFpm, pathAngleDeg, bankEstimateDeg };
+      const next: LiveFlight = {
+        ...data, altitudeFt: data.altitudeFt ?? null, groundSpeedKt, verticalRateFpm, pathAngleDeg, bankEstimateDeg,
+        receivedAt: data.receivedAt - clockLag(data.receivedAt, askedAt, response)
+      };
       const firstFix = !turbulenceFlight.current;
       turbulenceFlight.current = next;
       setLiveFlight(next);
       setTrackPoints(points => [...points, { lat: next.lat, lon: next.lon }].slice(-80));
       const age = ` · position ${Math.round(positionAgeMs(next.seenSeconds, next.receivedAt) / 1000)}s old`;
       setExternalStatus(`Live ADS-B connected to ${next.callsign}${age}.`);
-      if (firstFix) void updateTurbulence();
+      if (firstFix || outgrown(queriedFlight.current, next)) void updateTurbulence();
     } catch {
       if (!request.signal.aborted) clearLive("Live aircraft data is unavailable.");
     }
@@ -417,7 +455,7 @@ export default function TakeoffCompanion() {
   }, [running, bank.value, pitch.value, speed.value, liveFlight, elapsed, phase.text]);
 
   const bestSpeed: SensorValue = speed.value != null ? speed : { value: liveFlight?.groundSpeedKt ?? null, quality: liveFlight ? "good" : "none", updatedAt: liveFlight?.receivedAt ?? null };
-  const bestAltitude: SensorValue = altitude.value != null ? altitude : { value: liveFlight?.altitudeFt ?? null, quality: liveFlight ? "good" : "none", updatedAt: liveFlight?.receivedAt ?? null };
+  const bestAltitude: SensorValue = altitude.value != null ? altitude : { value: liveFlight?.altitudeFt ?? null, quality: liveFlight?.altitudeFt != null ? "good" : "none", updatedAt: liveFlight?.receivedAt ?? null };
   const bestPitch: SensorValue = pitch.value != null ? pitch : { value: liveFlight?.pathAngleDeg ?? null, quality: liveFlight?.pathAngleDeg != null ? "weak" : "none", updatedAt: liveFlight?.receivedAt ?? null };
   const bestBank: SensorValue = bank.value != null ? bank : { value: liveFlight?.bankEstimateDeg ?? null, quality: liveFlight?.bankEstimateDeg != null ? "weak" : "none", updatedAt: liveFlight?.receivedAt ?? null };
   const mapPoint = liveFlight ? { lat: liveFlight.lat, lon: liveFlight.lon } : phonePosition;
@@ -435,7 +473,7 @@ export default function TakeoffCompanion() {
 
   const metrics = [
     { label: "Ground speed", value: bestSpeed.value == null ? "—" : Math.round(bestSpeed.value).toString(), unit: `kt · ${speed.value != null ? "PHONE GPS" : liveFlight ? "LIVE ADS-B" : "NO FIX"}`, data: bestSpeed },
-    { label: "Altitude", value: bestAltitude.value == null ? "—" : Math.round(bestAltitude.value / 10) * 10 + "", unit: `ft · ${altitude.value != null ? "PHONE GPS" : liveFlight ? "LIVE ADS-B" : "NO FIX"}`, data: bestAltitude },
+    { label: "Altitude", value: bestAltitude.value == null ? "—" : Math.round(bestAltitude.value / 10) * 10 + "", unit: `ft · ${altitude.value != null ? "PHONE GPS" : liveFlight?.altitudeFt != null ? "LIVE ADS-B" : liveFlight ? "NOT REPORTED" : "NO FIX"}`, data: bestAltitude },
     { label: "Pitch / path", value: bestPitch.value == null ? "—" : `${Math.abs(bestPitch.value).toFixed(1)}°`, unit: bestPitch.value == null ? "" : `${bestPitch.value >= 0 ? "UP" : "DOWN"} · ${pitch.value != null ? "PHONE" : "FLIGHT-PATH EST."}`, data: bestPitch },
     { label: "Bank / turn", value: bestBank.value == null ? "—" : `${Math.abs(bestBank.value).toFixed(1)}°`, unit: bestBank.value == null || Math.abs(bestBank.value) < 1 ? "LEVEL" : `${bestBank.value > 0 ? "RIGHT" : "LEFT"} · ${bank.value != null ? "PHONE" : "TURN EST."}`, data: bestBank }
   ];
@@ -543,7 +581,10 @@ export default function TakeoffCompanion() {
           <article>
             <span>WEATHER-MODEL SIGNAL</span>
             <strong>{turbulence?.model?.signal ?? (turbulence?.availability.model === false ? "Unavailable" : emptySource)}</strong>
-            <small>{turbulence?.model?.shearKtPer1000Ft == null ? "Upper-air wind and convection" : `${Math.round(turbulence.model.shearKtPer1000Ft * 10) / 10} kt/1,000 ft shear near FL${Math.round(turbulence.position.altitudeFt / 100)}`}</small>
+            <small>{turbulence?.model?.shearKtPer1000Ft != null && turbulence.position.altitudeFt != null
+              ? `${Math.round(turbulence.model.shearKtPer1000Ft * 10) / 10} kt/1,000 ft shear near FL${Math.round(turbulence.position.altitudeFt / 100)}`
+              : turbulence && turbulence.position.altitudeFt == null ? "No aircraft altitude, so upper-air wind is not checked"
+              : "Upper-air wind and convection"}</small>
           </article>
         </div>
         <div className="forecast-actions">

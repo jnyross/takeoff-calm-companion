@@ -7,6 +7,8 @@ import {
 import { ADVISORY_RADIUS_KM, advisoryDistance, haversineKm, type Point } from "./geometry";
 
 type ProviderRecord = Record<string, unknown>;
+// When the same data would next give a different answer. Known even if the source is not usable yet.
+type Reading<T> = { value: T | null; changesAt: number };
 type Report = { intensity: string; altitudeFt: number | null; distanceKm: number | null; age: string; raw: string };
 
 function numeric(value: unknown): number | null {
@@ -29,25 +31,29 @@ function vectorWind(speedKt: number, directionDeg: number) {
 }
 
 function forecastAt(weather: unknown, point: Point, levels: ReturnType<typeof nearestPressureLevels>, now: number) {
-  if (!usable(weather) || !usable(weather.hourly)) return null;
+  let changesAt = Infinity;
+  const unavailable = () => ({ value: null, changesAt });
+  if (!usable(weather) || !usable(weather.hourly)) return unavailable();
   const { hourly, hourly_units: units, latitude, longitude } = weather;
-  if (units !== undefined && !usable(units)) return null;
-  if (weather.utc_offset_seconds !== undefined && weather.utc_offset_seconds !== 0) return null;
-  if (weather.timezone !== undefined && (typeof weather.timezone !== "string" || !/^(Etc\/)?(GMT|UTC)$/.test(weather.timezone))) return null;
-  if (units?.time !== undefined && units.time !== "iso8601" && units.time !== "unixtime") return null;
+  if (units !== undefined && !usable(units)) return unavailable();
+  if (weather.utc_offset_seconds !== undefined && weather.utc_offset_seconds !== 0) return unavailable();
+  if (weather.timezone !== undefined && (typeof weather.timezone !== "string" || !/^(Etc\/)?(GMT|UTC)$/.test(weather.timezone))) return unavailable();
+  if (units?.time !== undefined && units.time !== "iso8601" && units.time !== "unixtime") return unavailable();
   // Allow for the provider rounding the requested position to a nearby grid centre.
   if (latitude !== undefined || longitude !== undefined) {
     if (typeof latitude !== "number" || typeof longitude !== "number" || !validPoint(latitude, longitude)
-      || haversineKm(point, { lat: latitude, lon: longitude }) > 50) return null;
+      || haversineKm(point, { lat: latitude, lon: longitude }) > 50) return unavailable();
   }
   const hour = now - now % HOUR;
-  if (hourly.time !== undefined && !Array.isArray(hourly.time)) return null;
+  if (hourly.time !== undefined && !Array.isArray(hourly.time)) return unavailable();
   const times = hourly.time?.map(timestamp) ?? [hour];
+  // The next hour can bring a stronger signal, even if this hour has no reading at all.
+  changesAt = Math.min(...times.filter(time => time > now));
   const index = times.indexOf(hour);
-  if (index < 0 || index !== times.lastIndexOf(hour)) return null;
+  if (index < 0 || index !== times.lastIndexOf(hour)) return unavailable();
   // A conflicting time axis can hide a stronger signal in another field.
   if (!times.every(Number.isFinite)
-    || Object.values(hourly).some(series => Array.isArray(series) && series.length !== times.length)) return null;
+    || Object.values(hourly).some(series => Array.isArray(series) && series.length !== times.length)) return unavailable();
 
   const reading = (key: string, unit: string, max: number) => {
     const values = hourly[key];
@@ -55,17 +61,14 @@ function forecastAt(weather: unknown, point: Point, levels: ReturnType<typeof ne
     const value = values[index];
     return typeof value === "number" && value >= 0 && value <= max ? value : null;
   };
-  const lowSpeed = reading(`wind_speed_${levels[0].hpa}hPa`, "kn", 400);
-  const lowDir = reading(`wind_direction_${levels[0].hpa}hPa`, "°", 360);
-  const highSpeed = reading(`wind_speed_${levels[1].hpa}hPa`, "kn", 400);
-  const highDir = reading(`wind_direction_${levels[1].hpa}hPa`, "°", 360);
-  let shear: number | null = null;
-  if (lowSpeed != null && lowDir != null && highSpeed != null && highDir != null) {
-    const low = vectorWind(lowSpeed, lowDir);
-    const high = vectorWind(highSpeed, highDir);
-    const vectorChange = Math.hypot(high.u - low.u, high.v - low.v);
-    shear = vectorChange / (Math.abs(levels[1].feet - levels[0].feet) / 1000);
-  }
+  const [low, high] = levels.map(({ hpa, feet }) => {
+    const speed = reading(`wind_speed_${hpa}hPa`, "kn", 400);
+    const direction = reading(`wind_direction_${hpa}hPa`, "°", 360);
+    return speed == null || direction == null ? null : { feet, ...vectorWind(speed, direction) };
+  });
+  const shear = low && high
+    ? Math.hypot(high.u - low.u, high.v - low.v) / (Math.abs(high.feet - low.feet) / 1000)
+    : null;
   const readings = {
     shearKtPer1000Ft: shear,
     cape: reading("cape", "J/kg", 20000),
@@ -74,20 +77,23 @@ function forecastAt(weather: unknown, point: Point, levels: ReturnType<typeof ne
     weatherCode: reading("weather_code", "wmo code", 99)
   };
   const signal = modelSignal(readings);
-  if (!signal) return null;
-  return {
+  if (!signal) return unavailable();
+  return { changesAt, value: {
     signal,
     ...readings,
     levels: levels.map(level => level.hpa),
     note: "Heuristic comfort signal from forecast upper-air wind shear and convective weather; not WAFS EDR."
-  };
+  } };
 }
 
-function rideReports(payload: unknown, point: Point, now: number) {
+function rideReports(payload: unknown, point: Point, now: number): Reading<Report[]> {
   const rows = Array.isArray(payload) ? payload : usable(payload) ? payload.data : null;
-  if (!Array.isArray(rows)) return null;
+  let changesAt = Infinity;
+  if (!Array.isArray(rows)) return { value: null, changesAt };
   // Keep bounded display details while considering both AWC layers and every report.
   const groups: Report[][] = [[], [], []];
+  // The strongest report with an unreadable place or time. Milder ones cannot give an all-clear beside it.
+  let unreadable = -1;
   for (const row of rows) {
     if (!usable(row)) continue;
     let rank = -1;
@@ -102,21 +108,33 @@ function rideReports(payload: unknown, point: Point, now: number) {
       }
     }
     if (rank < 0 || groups[rank].length >= 5) continue;
-    const time = row.obsTime ?? row.observationTime ?? row.reportTime ?? row.receiptTime;
-    const observed = time === undefined ? null : timestamp(time);
-    if (observed != null) {
-      const age = now - observed;
-      if (!(age >= -REPORT_CLOCK_SKEW && age < REPORT_WINDOW)) continue;
-    }
     let distanceKm = null;
+    let placed = true;
     if ("lat" in row || "lon" in row || "latitude" in row || "longitude" in row) {
       const lat = numeric(row.lat ?? row.latitude);
       const lon = numeric(row.lon ?? row.longitude);
-      if (lat == null || lon == null || !validPoint(lat, lon)) continue;
-      // Check the requested bounding box with room for its two-decimal rounding.
-      const deltaLon = Math.abs(lon - point.lon);
-      if (Math.abs(lat - point.lat) > 3.01 || Math.min(deltaLon, 360 - deltaLon) > 4.01) continue;
-      distanceKm = Math.round(haversineKm(point, { lat, lon }));
+      placed = lat != null && lon != null && validPoint(lat, lon);
+      if (lat != null && lon != null && placed) {
+        // Check the requested bounding box with room for its two-decimal rounding.
+        const deltaLon = Math.abs(lon - point.lon);
+        if (Math.abs(lat - point.lat) > 3.01 || Math.min(deltaLon, 360 - deltaLon) > 4.01) continue;
+        distanceKm = Math.round(haversineKm(point, { lat, lon }));
+      }
+    }
+    const time = row.obsTime ?? row.observationTime ?? row.reportTime ?? row.receiptTime;
+    const observed = time === undefined ? null : timestamp(time);
+    if (observed != null && Number.isFinite(observed)) {
+      if (now >= observed + REPORT_WINDOW) continue;
+      const countsFrom = observed - REPORT_CLOCK_SKEW;
+      if (countsFrom > now) {
+        changesAt = Math.min(changesAt, countsFrom);
+        continue;
+      }
+      changesAt = Math.min(changesAt, observed + REPORT_WINDOW);
+    }
+    if (!placed || Number.isNaN(observed)) {
+      unreadable = Math.max(unreadable, rank);
+      continue;
     }
     const flightLevel = numeric(row.fltLvl ?? row.flightLevel ?? row.altitude);
     groups[rank].push({
@@ -127,16 +145,20 @@ function rideReports(payload: unknown, point: Point, now: number) {
       raw: textValue(row, ["rawOb", "rawText", "rawReport"]).slice(0, 180)
     });
   }
+  const strongest = groups.findLastIndex(group => group.length);
   const reports = groups.reverse().flat().slice(0, 5);
-  return rows.length && !reports.length ? null : reports;
+  return { value: (rows.length && !reports.length) || unreadable > strongest ? null : reports, changesAt };
 }
 
 function nearbyAdvisories(payload: unknown, point: Point, now: number) {
-  if (!usable(payload) || !Array.isArray(payload.features)) return null;
-  if (payload.type !== undefined && payload.type !== "FeatureCollection") return null;
   const advisories = [];
-  let expiresAt = Infinity;
-  let available = payload.features.length === 0;
+  let changesAt = Infinity;
+  if (!usable(payload) || !Array.isArray(payload.features)
+    || (payload.type !== undefined && payload.type !== "FeatureCollection")) return { value: null, changesAt };
+  // Any active advisory shows that the list is current. Only nearby ride hazards affect the signal.
+  let currentUntil = payload.features.length ? -Infinity : Infinity;
+  let currentFrom = Infinity;
+  let unplaced = false;
   for (const feature of payload.features) {
     if (!usable(feature) || !usable(feature.properties)) continue;
     if (feature.type !== undefined && feature.type !== "Feature") continue;
@@ -144,24 +166,29 @@ function nearbyAdvisories(payload: unknown, point: Point, now: number) {
     const start = [properties.validTimeFrom, properties.validFrom, properties.startTime].find(t => t !== undefined);
     const end = [properties.validTimeTo, properties.validTo, properties.endTime].find(t => t !== undefined);
     const validTo = end === undefined ? Infinity : timestamp(end);
-    if (!(validTo > now)) continue;
     const validFrom = start === undefined ? -Infinity : timestamp(start);
-    if (!(validFrom <= now)) {
-      if (validFrom > now) expiresAt = Math.min(expiresAt, validFrom);
-      continue;
-    }
+    if (!(validTo > Math.max(now, validFrom))) continue;
     const hazard = textValue(properties, ["hazard", "phenomenon", "type"]);
     const relevant = rideHazard(hazard);
     if (!relevant && !/^(ICE|ICING|MTW|DS|SS|TC|VA)$/i.test(hazard)) continue;
+    const active = validFrom <= now;
     let distance = null;
     if (feature.geometry !== undefined) {
-      if (!usable(feature.geometry)) continue;
-      distance = advisoryDistance(point, feature.geometry);
-      if (!Number.isFinite(distance)) continue;
+      distance = usable(feature.geometry) ? advisoryDistance(point, feature.geometry) : NaN;
+      if (!Number.isFinite(distance)) {
+        // A ride hazard that cannot be placed could be here, so the rest of the list is no all-clear.
+        if (relevant) {
+          unplaced ||= active;
+          changesAt = Math.min(changesAt, active ? validTo : validFrom);
+        }
+        continue;
+      }
     }
-    available = true;
-    expiresAt = Math.min(expiresAt, validTo);
-    if (!relevant || (distance != null && distance > ADVISORY_RADIUS_KM + 1e-8)) continue;
+    const nearby = relevant && (distance == null || distance <= ADVISORY_RADIUS_KM + 1e-8);
+    if (active) currentUntil = Math.max(currentUntil, validTo);
+    else currentFrom = Math.min(currentFrom, validFrom);
+    if (nearby) changesAt = Math.min(changesAt, active ? validTo : validFrom);
+    if (!nearby || !active) continue;
     advisories.push({
       hazard,
       name: textValue(properties, ["firName", "firId", "icaoId", "name"]) || "International SIGMET",
@@ -170,12 +197,14 @@ function nearbyAdvisories(payload: unknown, point: Point, now: number) {
     });
     if (advisories.length === 5) break;
   }
-  return available ? { advisories, expiresAt } : null;
+  const available = currentUntil > now && (advisories.length > 0 || !unplaced);
+  return { value: available ? advisories : null, changesAt: Math.min(changesAt, available ? currentUntil : currentFrom) };
 }
 
-function decode<T>(response: PromiseSettledResult<unknown>, parse: (data: unknown) => T) {
-  if (response.status !== "fulfilled") return null;
-  try { return parse(response.value); } catch { return null; }
+function decode<T>(response: PromiseSettledResult<unknown>, parse: (data: unknown) => Reading<T>): Reading<T> {
+  const failed = { value: null, changesAt: Infinity };
+  if (response.status !== "fulfilled") return failed;
+  try { return parse(response.value); } catch { return failed; }
 }
 
 async function fetchJson(url: string, signal: AbortSignal, userAgent = "TakeoffCalmCompanion/1.0 contact: site-owner") {
@@ -193,9 +222,12 @@ async function fetchJson(url: string, signal: AbortSignal, userAgent = "TakeoffC
 export async function GET(request: NextRequest) {
   const lat = numeric(request.nextUrl.searchParams.get("lat"));
   const lon = numeric(request.nextUrl.searchParams.get("lon"));
-  const altitudeFt = numeric(request.nextUrl.searchParams.get("altitudeFt") ?? 30000);
-  if (lat == null || lon == null || !validPoint(lat, lon) || altitudeFt == null || !validAltitude(altitudeFt)) {
-    return NextResponse.json({ error: "A valid aircraft position and altitude are required." },
+  // An aircraft on the ground, or one that omits its altitude, has no known layer. Never assume cruise.
+  const altitude = request.nextUrl.searchParams.get("altitudeFt");
+  const altitudeFt = numeric(altitude);
+  if (lat == null || lon == null || !validPoint(lat, lon)
+    || (altitude != null && (altitudeFt == null || !validAltitude(altitudeFt)))) {
+    return NextResponse.json({ error: "A valid aircraft position is required, and any altitude must be valid." },
       { status: 400, headers: { "Cache-Control": "no-store" } });
   }
 
@@ -228,10 +260,12 @@ export async function GET(request: NextRequest) {
 
   // A slow peer can take us past a validity boundary. Check all sources at the same instant.
   const generatedAt = Date.now();
-  const model = decode(forecast, data => forecastAt(data, point, levels, generatedAt));
-  const reports = decode(rides, data => rideReports(data, point, generatedAt));
-  const nearby = decode(warnings, data => nearbyAdvisories(data, point, generatedAt));
-  const advisories = nearby?.advisories;
+  const modelReading = decode(forecast, data => forecastAt(data, point, levels, generatedAt));
+  const reportReading = decode(rides, data => rideReports(data, point, generatedAt));
+  const advisoryReading = decode(warnings, data => nearbyAdvisories(data, point, generatedAt));
+  const model = modelReading.value;
+  const reports = reportReading.value;
+  const advisories = advisoryReading.value;
   const availability = { model: model != null, reports: reports != null, advisories: advisories != null };
 
   if (!availability.model && !availability.reports && !availability.advisories) {
@@ -249,7 +283,9 @@ export async function GET(request: NextRequest) {
       : "No significant nearby advisory, ride report or strong model signal was found. That cannot promise perfectly smooth air, so keep your belt comfortably fastened.";
 
   const evidence = { generatedAt, model, reports: reports ?? [], advisories: advisories ?? [] };
-  const expiresAt = Math.min(evidenceExpiry(evidence), nearby?.expiresAt ?? Infinity);
+  // A source that cannot contribute yet still limits how long its peers' answer stands.
+  const expiresAt = Math.min(evidenceExpiry(evidence),
+    modelReading.changesAt, reportReading.changesAt, advisoryReading.changesAt);
   return NextResponse.json({
     version: OUTLOOK_VERSION,
     ...evidence,
