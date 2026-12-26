@@ -81,10 +81,11 @@ export default function TakeoffCompanion() {
   const [callsign, setCallsign] = useState("BAW584");
   const [externalEnabled, setExternalEnabled] = useState(false);
   const [liveFlight, setLiveFlight] = useState<LiveFlight | null>(null);
-  const [externalStatus, setExternalStatus] = useState("Internet fallback is off.");
-  const [turbulence, setTurbulence] = useState<TurbulenceOutlook | null>(null);
-  const [turbulenceStatus, setTurbulenceStatus] = useState("Connect live aircraft data to check the weather near the aircraft.");
+  const [externalStatus, setExternalStatus] = useState("");
+  const [outlook, setOutlook] = useState<TurbulenceOutlook | "Waiting" | "Checking" | "Unavailable">("Waiting");
   const [trackPoints, setTrackPoints] = useState<MapPoint[]>([]);
+  const flightRequest = useRef<AbortController | null>(null);
+  const outlookRequest = useRef<AbortController | null>(null);
   const turbulenceFlight = useRef<LiveFlight | null>(null);
   const previousLive = useRef<{ trackDeg: number; groundSpeedKt: number; receivedAt: number } | null>(null);
   const baseAltitude = useRef<number | null>(null);
@@ -172,11 +173,63 @@ export default function TakeoffCompanion() {
     }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 12000 });
   }, []);
 
-  const updateExternalFlight = useCallback(async () => {
+  const clearLive = useCallback((reason = "") => {
+    flightRequest.current?.abort();
+    outlookRequest.current?.abort();
+    previousLive.current = null;
+    turbulenceFlight.current = null;
+    setLiveFlight(null);
+    setTrackPoints([]);
+    setExternalStatus(reason);
+    setOutlook(reason ? "Unavailable" : "Waiting");
+  }, []);
+
+  const updateTurbulence = useCallback(async () => {
+    const flight = turbulenceFlight.current;
+    if (!flight) return;
+    outlookRequest.current?.abort();
+    const request = new AbortController();
+    outlookRequest.current = request;
+    setOutlook("Checking");
     try {
-      const response = await fetch(`/api/flight?callsign=${encodeURIComponent(callsign)}`, { cache: "no-store" });
+      const params = new URLSearchParams({
+        lat: flight.lat.toString(),
+        lon: flight.lon.toString(),
+        altitudeFt: (flight.altitudeFt ?? 30000).toString()
+      });
+      const response = await fetch(`/api/turbulence?${params}`, {
+        cache: "no-store", signal: AbortSignal.any([request.signal, AbortSignal.timeout(10000)])
+      });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Live aircraft data is unavailable.");
+      if (request.signal.aborted) return;
+      const sources = data?.availability;
+      const hasSource = sources?.reports === true || sources?.advisories === true || (sources?.model === true && data.model != null);
+      if (!response.ok || !hasSource
+        || !["lower", "some", "elevated"].includes(data.signal) || !Number.isFinite(data.generatedAt)
+        || typeof data.message !== "string" || !Array.isArray(data.reports) || !Array.isArray(data.advisories)) {
+        setOutlook("Unavailable");
+        return;
+      }
+      setOutlook(data);
+    } catch {
+      if (!request.signal.aborted) setOutlook("Unavailable");
+    }
+  }, []);
+
+  const updateExternalFlight = useCallback(async () => {
+    flightRequest.current?.abort();
+    const request = new AbortController();
+    flightRequest.current = request;
+    try {
+      const response = await fetch(`/api/flight?callsign=${encodeURIComponent(callsign)}`, {
+        cache: "no-store", signal: AbortSignal.any([request.signal, AbortSignal.timeout(7000)])
+      });
+      const data = await response.json();
+      if (request.signal.aborted) return;
+      if (!response.ok || !Number.isFinite(data?.lat) || !Number.isFinite(data?.lon)) {
+        clearLive(typeof data?.error === "string" ? data.error : "Live aircraft data is unavailable.");
+        return;
+      }
       const groundSpeedKt = typeof data.groundSpeedKt === "number" ? data.groundSpeedKt : null;
       const verticalRateFpm = typeof data.verticalRateFpm === "number" ? data.verticalRateFpm : null;
       const pathAngleDeg = groundSpeedKt && verticalRateFpm != null
@@ -196,49 +249,48 @@ export default function TakeoffCompanion() {
         previousLive.current = { trackDeg: data.trackDeg, groundSpeedKt, receivedAt: data.receivedAt };
       }
       const next: LiveFlight = { ...data, groundSpeedKt, verticalRateFpm, pathAngleDeg, bankEstimateDeg };
+      const firstFix = !turbulenceFlight.current;
       turbulenceFlight.current = next;
       setLiveFlight(next);
       setTrackPoints(points => [...points, { lat: next.lat, lon: next.lon }].slice(-80));
       const age = next.seenSeconds == null ? "" : ` · position ${Math.round(next.seenSeconds)}s old`;
       setExternalStatus(`Live ADS-B connected to ${next.callsign}${age}.`);
-    } catch (error) {
-      setExternalStatus(error instanceof Error ? error.message : "Live aircraft data is unavailable.");
+      if (firstFix) void updateTurbulence();
+    } catch {
+      if (!request.signal.aborted) clearLive("Live aircraft data is unavailable.");
     }
-  }, [callsign]);
+  }, [callsign, clearLive, updateTurbulence]);
 
   useEffect(() => {
-    if (!externalEnabled) return;
-    updateExternalFlight();
-    const timer = window.setInterval(updateExternalFlight, 8000);
-    return () => window.clearInterval(timer);
-  }, [externalEnabled, updateExternalFlight]);
-
-  const updateTurbulence = useCallback(async () => {
-    const flight = turbulenceFlight.current;
-    if (!flight) return;
-    try {
-      setTurbulenceStatus("Checking official advisories, ride reports and upper-air weather…");
-      const params = new URLSearchParams({
-        lat: flight.lat.toString(),
-        lon: flight.lon.toString(),
-        altitudeFt: (flight.altitudeFt ?? 30000).toString()
-      });
-      const response = await fetch(`/api/turbulence?${params}`, { cache: "no-store" });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "The turbulence outlook is unavailable.");
-      setTurbulence(data);
-      setTurbulenceStatus(`Updated ${new Date(data.generatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Refreshes about once a minute.`);
-    } catch (error) {
-      setTurbulenceStatus(error instanceof Error ? error.message : "The turbulence outlook is unavailable.");
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!externalEnabled) return;
-    const first = window.setTimeout(updateTurbulence, 1500);
-    const timer = window.setInterval(updateTurbulence, 60000);
-    return () => { window.clearTimeout(first); window.clearInterval(timer); };
-  }, [externalEnabled, updateTurbulence]);
+    if (!externalEnabled || !callsign.trim()) return;
+    let flightTimer: number;
+    let outlookTimer: number;
+    const stop = () => {
+      window.clearInterval(flightTimer);
+      window.clearInterval(outlookTimer);
+      flightRequest.current?.abort();
+      outlookRequest.current?.abort();
+    };
+    const offline = () => {
+      stop();
+      clearLive("You’re offline. The timed companion still works.");
+    };
+    const start = () => {
+      stop();
+      void updateExternalFlight();
+      flightTimer = window.setInterval(updateExternalFlight, 8000);
+      outlookTimer = window.setInterval(updateTurbulence, 60000);
+    };
+    if (window.navigator.onLine === false) offline();
+    else start();
+    window.addEventListener("offline", offline);
+    window.addEventListener("online", start);
+    return () => {
+      stop();
+      window.removeEventListener("offline", offline);
+      window.removeEventListener("online", start);
+    };
+  }, [externalEnabled, callsign, clearLive, updateExternalFlight, updateTurbulence]);
 
   const enableSensors = useCallback(async () => {
     let motionGranted = false;
@@ -307,6 +359,17 @@ export default function TakeoffCompanion() {
   const bestPitch: SensorValue = pitch.value != null ? pitch : { value: liveFlight?.pathAngleDeg ?? null, quality: liveFlight?.pathAngleDeg != null ? "weak" : "none", updatedAt: liveFlight?.receivedAt ?? null };
   const bestBank: SensorValue = bank.value != null ? bank : { value: liveFlight?.bankEstimateDeg ?? null, quality: liveFlight?.bankEstimateDeg != null ? "weak" : "none", updatedAt: liveFlight?.receivedAt ?? null };
   const mapPoint = liveFlight ? { lat: liveFlight.lat, lon: liveFlight.lon } : phonePosition;
+  const flightStatus = !externalEnabled ? "Internet fallback is off."
+    : externalStatus || (callsign.trim() ? "Checking live aircraft data…" : "Enter a flight callsign.");
+  const turbulence = typeof outlook === "string" ? null : outlook;
+  const emptySource = outlook === "Unavailable" ? "Unavailable" : "—";
+  const updatedAt = useMemo(() => turbulence && new Date(turbulence.generatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), [turbulence]);
+  const turbulenceStatus = updatedAt
+    ? `Updated ${updatedAt}. Refreshes about once a minute.`
+    : outlook === "Checking" ? "Checking official advisories, ride reports and upper-air weather…"
+    : liveFlight ? "We’ll check again in about a minute. You can also refresh now."
+    : outlook === "Unavailable" ? "We’ll check again when a live aircraft position is available."
+    : "Connect live aircraft data to check the weather near the aircraft.";
 
   const metrics = [
     { label: "Ground speed", value: bestSpeed.value == null ? "—" : Math.round(bestSpeed.value).toString(), unit: `kt · ${speed.value != null ? "PHONE GPS" : liveFlight ? "LIVE ADS-B" : "NO FIX"}`, data: bestSpeed },
@@ -372,10 +435,17 @@ export default function TakeoffCompanion() {
           <span className={`network-state ${liveFlight ? "connected" : ""}`}>{liveFlight ? "Connected" : "Not connected"}</span>
         </div>
         <div className="live-controls">
-          <label htmlFor="callsign">Flight callsign<input id="callsign" value={callsign} onChange={event => setCallsign(event.target.value.toUpperCase())} autoCapitalize="characters" /></label>
-          <button onClick={() => { setExternalEnabled(value => !value); setTrackPoints([]); previousLive.current = null; }}>{externalEnabled ? "Stop live data" : "Use live aircraft data"}</button>
+          <label htmlFor="callsign">Flight callsign<input id="callsign" value={callsign} onChange={event => {
+            const next = event.target.value.toUpperCase();
+            if (externalEnabled && next !== callsign) clearLive();
+            setCallsign(next);
+          }} autoCapitalize="characters" /></label>
+          <button onClick={() => {
+            clearLive();
+            setExternalEnabled(!externalEnabled);
+          }}>{externalEnabled ? "Stop live data" : "Use live aircraft data"}</button>
         </div>
-        <p className="external-status">{externalStatus}</p>
+        <p className="external-status">{flightStatus}</p>
         <div className="compare-grid">
           <div><span>PHONE PITCH</span><strong>{pitch.value == null ? "—" : `${pitch.value.toFixed(1)}°`}</strong><small>Direct phone orientation</small></div>
           <div><span>LIVE PATH ANGLE</span><strong>{liveFlight?.pathAngleDeg == null ? "—" : `${liveFlight.pathAngleDeg.toFixed(1)}°`}</strong><small>Vertical rate ÷ ground speed</small></div>
@@ -391,24 +461,26 @@ export default function TakeoffCompanion() {
       <section className={`turbulence-panel ${turbulence?.signal ?? "waiting"}`}>
         <div className="live-heading">
           <div><p className="eyebrow">LIVE TURBULENCE OUTLOOK</p><h2>Comfort forecast near the aircraft</h2></div>
-          <span className={`outlook-badge ${turbulence?.signal ?? "waiting"}`}>{turbulence ? `${turbulence.signal} signal` : "Waiting"}</span>
+          <span className={`outlook-badge ${turbulence?.signal ?? "waiting"}`} role="status">{typeof outlook === "string" ? outlook : `${outlook.signal} signal`}</span>
         </div>
-        <p className="outlook-message">{turbulence?.message ?? "When live aircraft data finds your flight, this combines official aviation advisories, recent ride reports and upper-air forecast data."}</p>
+        <p className="outlook-message">{outlook === "Unavailable"
+          ? "There’s no current turbulence outlook. Keep your belt comfortably fastened. The timed companion still works."
+          : turbulence?.message ?? "When live aircraft data finds your flight, this combines official aviation advisories, recent ride reports and upper-air forecast data."}</p>
         <p className="external-status">{turbulenceStatus}</p>
         <div className="source-grid">
           <article>
             <span>OFFICIAL ADVISORIES</span>
-            <strong>{!turbulence ? "—" : turbulence.availability.advisories ? turbulence.advisories.length || "None nearby" : "Unavailable"}</strong>
+            <strong>{!turbulence ? emptySource : turbulence.availability.advisories ? turbulence.advisories.length || "None nearby" : "Unavailable"}</strong>
             <small>{turbulence?.advisories[0] ? `${turbulence.advisories[0].hazard} · ${turbulence.advisories[0].distanceKm ?? "?"} km` : "Worldwide international SIGMET check"}</small>
           </article>
           <article>
             <span>RECENT RIDE REPORTS</span>
-            <strong>{!turbulence ? "—" : turbulence.availability.reports ? turbulence.reports.length || "None found" : "Unavailable"}</strong>
+            <strong>{!turbulence ? emptySource : turbulence.availability.reports ? turbulence.reports.length || "None found" : "Unavailable"}</strong>
             <small>{turbulence?.reports[0] ? `${turbulence.reports[0].intensity} · ${turbulence.reports[0].distanceKm ?? "?"} km` : "PIREPs/AIREPs may be sparse in Europe"}</small>
           </article>
           <article>
             <span>WEATHER-MODEL SIGNAL</span>
-            <strong>{turbulence?.model?.signal ?? (turbulence?.availability.model === false ? "Unavailable" : "—")}</strong>
+            <strong>{turbulence?.model?.signal ?? (turbulence?.availability.model === false ? "Unavailable" : emptySource)}</strong>
             <small>{turbulence?.model?.shearKtPer1000Ft == null ? "Upper-air wind and convection" : `${turbulence.model.shearKtPer1000Ft} kt/1,000 ft shear near FL${Math.round((liveFlight?.altitudeFt ?? 0) / 100)}`}</small>
           </article>
         </div>

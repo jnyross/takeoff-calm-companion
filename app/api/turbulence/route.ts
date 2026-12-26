@@ -15,7 +15,7 @@ const PRESSURE_LEVELS = [
 ];
 
 function numeric(value: unknown): number | null {
-  if (value == null || value === "") return null;
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
   const result = typeof value === "number" ? value : Number(value);
   return Number.isFinite(result) ? result : null;
 }
@@ -55,10 +55,11 @@ function vectorWind(speedKt: number, directionDeg: number) {
   return { u: -speedKt * Math.sin(radians), v: -speedKt * Math.cos(radians) };
 }
 
-async function fetchJson(url: string, userAgent = "TakeoffCalmCompanion/1.0 contact: site-owner") {
+async function fetchJson(url: string, signal: AbortSignal, userAgent = "TakeoffCalmCompanion/1.0 contact: site-owner") {
   const response = await fetch(url, {
     headers: { Accept: "application/json, application/geo+json", "User-Agent": userAgent },
-    next: { revalidate: 60 }
+    cache: "no-store",
+    signal
   });
   if (!response.ok) throw new Error(`${new URL(url).hostname} returned ${response.status}`);
   return response.json() as Promise<unknown>;
@@ -92,20 +93,24 @@ export async function GET(request: NextRequest) {
   pirepUrl.searchParams.set("age", "3");
 
   const isigmetUrl = "https://aviationweather.gov/api/data/isigmet?format=geojson";
+  const deadline = AbortSignal.timeout(5000);
   const settled = await Promise.allSettled([
-    fetchJson(weatherUrl.toString(), "TakeoffCalmCompanion/1.0"),
-    fetchJson(pirepUrl.toString()),
-    fetchJson(isigmetUrl)
+    fetchJson(weatherUrl.toString(), deadline, "TakeoffCalmCompanion/1.0"),
+    fetchJson(pirepUrl.toString(), deadline),
+    fetchJson(isigmetUrl, deadline)
   ]);
 
   let model: { signal: "lower" | "some" | "elevated"; shearKtPer1000Ft: number | null; cape: number | null; precipitationMm: number | null; levels: number[]; note: string } | null = null;
   if (settled[0].status === "fulfilled") {
-    const weather = settled[0].value as { hourly?: Record<string, unknown[]> };
-    const values = weather.hourly ?? {};
-    const lowSpeed = numeric(values[`wind_speed_${levels[0].hpa}hPa`]?.[0]);
-    const lowDir = numeric(values[`wind_direction_${levels[0].hpa}hPa`]?.[0]);
-    const highSpeed = numeric(values[`wind_speed_${levels[1].hpa}hPa`]?.[0]);
-    const highDir = numeric(values[`wind_direction_${levels[1].hpa}hPa`]?.[0]);
+    const weather = settled[0].value as { hourly?: Record<string, unknown> } | null;
+    const reading = (key: string) => {
+      const series = weather?.hourly?.[key];
+      return Array.isArray(series) ? numeric(series[0]) : null;
+    };
+    const lowSpeed = reading(`wind_speed_${levels[0].hpa}hPa`);
+    const lowDir = reading(`wind_direction_${levels[0].hpa}hPa`);
+    const highSpeed = reading(`wind_speed_${levels[1].hpa}hPa`);
+    const highDir = reading(`wind_direction_${levels[1].hpa}hPa`);
     let shear: number | null = null;
     if (lowSpeed != null && lowDir != null && highSpeed != null && highDir != null) {
       const low = vectorWind(lowSpeed, lowDir);
@@ -113,34 +118,38 @@ export async function GET(request: NextRequest) {
       const vectorChange = Math.hypot(high.u - low.u, high.v - low.v);
       shear = vectorChange / (Math.abs(levels[1].feet - levels[0].feet) / 1000);
     }
-    const cape = numeric(values.cape?.[0]);
-    const showers = numeric(values.showers?.[0]) ?? 0;
-    const precipitation = numeric(values.precipitation?.[0]);
-    const weatherCode = numeric(values.weather_code?.[0]);
-    const convective = (cape ?? 0) >= 1000 && (showers > 0 || (precipitation ?? 0) > 0) || (weatherCode ?? 0) >= 95;
-    const mixed = (cape ?? 0) >= 500 || showers >= 0.5 || (shear ?? 0) >= 3;
+    const cape = reading("cape");
+    const showers = reading("showers");
+    const precipitation = reading("precipitation");
+    const weatherCode = reading("weather_code");
+    const convective = (cape ?? 0) >= 1000 && ((showers ?? 0) > 0 || (precipitation ?? 0) > 0) || (weatherCode ?? 0) >= 95;
+    const mixed = (cape ?? 0) >= 500 || (showers ?? 0) >= 0.5 || (shear ?? 0) >= 3;
     const signal = convective || (shear ?? 0) >= 6 ? "elevated" : mixed ? "some" : "lower";
-    model = {
+    const hasReadings = shear != null || cape != null || showers != null || weatherCode != null;
+    model = hasReadings ? {
       signal,
       shearKtPer1000Ft: shear == null ? null : Math.round(shear * 10) / 10,
       cape,
       precipitationMm: precipitation,
       levels: levels.map(level => level.hpa),
       note: "Heuristic comfort signal from forecast upper-air wind shear and convective weather; not WAFS EDR."
-    };
+    } : null;
   }
 
+  const availability = { model: model != null, reports: false, advisories: false };
   const reports: Array<{ intensity: string; altitudeFt: number | null; distanceKm: number | null; age: string; raw: string }> = [];
-  if (settled[1].status === "fulfilled") {
-    const payload = settled[1].value;
-    const rows = Array.isArray(payload) ? payload : (payload as { data?: unknown[] })?.data ?? [];
+  const payload = settled[1].status === "fulfilled" ? settled[1].value : null;
+  const rows = Array.isArray(payload) ? payload : (payload as { data?: unknown } | null)?.data;
+  if (Array.isArray(rows)) {
+    availability.reports = rows.length === 0;
     for (const value of rows.slice(0, 100)) {
       if (!value || typeof value !== "object") continue;
       const row = value as Pirep;
-      const intensity = textValue(row, ["turbInten", "turbulenceIntensity", "turbulence"]);
-      if (!intensity) continue;
+      const intensity = textValue(row, ["turbInten", "turbulenceIntensity", "turbulence"]).trim();
       const reportLat = numeric(row.lat ?? row.latitude);
       const reportLon = numeric(row.lon ?? row.longitude);
+      if (intensity || (reportLat != null && reportLon != null)) availability.reports = true;
+      if (!intensity) continue;
       const flightLevel = numeric(row.fltLvl ?? row.flightLevel ?? row.altitude);
       reports.push({
         intensity,
@@ -153,11 +162,15 @@ export async function GET(request: NextRequest) {
   }
 
   const advisories: Array<{ hazard: string; name: string; validTo: string; distanceKm: number | null }> = [];
-  if (settled[2].status === "fulfilled") {
-    const payload = settled[2].value as { features?: GeoFeature[] };
-    for (const feature of payload.features ?? []) {
-      const properties = feature.properties ?? {};
+  const geojson = settled[2].status === "fulfilled" ? settled[2].value as { features?: GeoFeature[] } | null : null;
+  if (Array.isArray(geojson?.features)) {
+    availability.advisories = geojson.features.length === 0;
+    for (const feature of geojson.features) {
+      const properties = feature?.properties;
+      if (!properties || typeof properties !== "object") continue;
       const summary = Object.values(properties).filter(value => typeof value === "string").join(" ");
+      if (!summary.trim()) continue;
+      availability.advisories = true;
       if (!/TURB|THUNDER|\bTS\b|CONVECT|CB/i.test(summary)) continue;
       const pairs = coordinatePairs(feature.geometry?.coordinates);
       const distance = pairs.length ? Math.min(...pairs.map(pair => haversineKm(point, pair))) : null;
@@ -169,6 +182,13 @@ export async function GET(request: NextRequest) {
         distanceKm: distance == null ? null : Math.round(distance)
       });
     }
+  }
+
+  if (!availability.model && !availability.reports && !availability.advisories) {
+    return NextResponse.json({
+      error: "The turbulence outlook is unavailable. No weather source could be checked.",
+      signal: null, availability, model, reports, advisories
+    }, { status: 503, headers: { "Cache-Control": "no-store" } });
   }
 
   const reportSeverity = reports.some(report => /SEV|EXTRM/i.test(report.intensity)) ? "elevated"
@@ -190,15 +210,11 @@ export async function GET(request: NextRequest) {
     model,
     reports: reports.slice(0, 5),
     advisories: advisories.slice(0, 5),
-    availability: {
-      model: settled[0].status === "fulfilled",
-      reports: settled[1].status === "fulfilled",
-      advisories: settled[2].status === "fulfilled"
-    },
+    availability,
     sources: {
       advisories: "NOAA/NWS Aviation Weather Center international SIGMETs",
       reports: "NOAA/NWS Aviation Weather Center PIREPs/AIREPs",
       model: "Open-Meteo upper-air forecast model"
     }
-  }, { headers: { "Cache-Control": "public, max-age=30, s-maxage=60, stale-while-revalidate=120" } });
+  }, { headers: { "Cache-Control": "public, max-age=30, s-maxage=60, must-revalidate" } });
 }
