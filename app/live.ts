@@ -19,12 +19,31 @@ export function positionAgeMs(seenSeconds: unknown, receivedAt: number, now = Da
   return seenSeconds * 1000 + Math.max(0, now - receivedAt);
 }
 
+const STATUS_FIELDS = [
+  "status", "statusCode", "status_code", "httpStatus", "http_status",
+  "httpStatusCode", "http_status_code", "statusText", "status_text"
+];
+
+// AWC uses "success". A provider can also embed an HTTP status line in a 200 response.
+function successfulStatus(status: unknown) {
+  if (status === undefined || status === 200) return true;
+  return typeof status === "string"
+    && /^(?:success|ok|(?:HTTP(?:\/\d+(?:\.\d+)?)?\s+)?200(?:\s+OK)?)$/i.test(status.trim());
+}
+
+// Generic fields can also contain non-HTTP data, so only reject explicit failures there.
+function failureDetail(value: unknown) {
+  if (typeof value !== "string" && typeof value !== "number") return false;
+  return /^(?:(?:HTTP(?:\/[\d.]+)?\s+)?[45]\d{2}(?!\d)|(?:service\s+)?unavailable\b)/i.test(String(value).trim());
+}
+
 export function usable(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const { error, errors, success, ok, status } = value as Record<string, unknown>;
+  const record = value as Record<string, unknown>;
+  const { error, errors, success, ok } = record;
   if (error || (Array.isArray(errors) ? errors.length : errors) || success === false || ok === false) return false;
-  if (typeof status === "string" && /^(error|failed|failure)$/i.test(status.trim())) return false;
-  return !((typeof status === "number" || typeof status === "string") && Number(status) >= 400);
+  return STATUS_FIELDS.every(field => successfulStatus(record[field]))
+    && !failureDetail(record.code) && !failureDetail(record.message) && !failureDetail(record.reason);
 }
 
 // AWC uses epoch seconds. Open-Meteo's ISO timestamps omit the requested UTC zone.

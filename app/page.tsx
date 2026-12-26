@@ -57,12 +57,12 @@ function currentOutlook(data: TurbulenceOutlook | null, flight: LiveFlight) {
   if (!flags.every(flag => typeof flag === "boolean") || !flags.some(Boolean)) return false;
   const nonNegative = (n: number) => Number.isFinite(n) && n >= 0;
   if (!Array.isArray(reports) || (!availability.reports && reports.length)
-    || reports.some(r => reportRank(r?.intensity) < 0 || (r.distanceKm != null && !nonNegative(r.distanceKm)))) return false;
+    || reports.some(r => !usable(r) || reportRank(r.intensity) < 0 || (r.distanceKm != null && !nonNegative(r.distanceKm)))) return false;
   if (!Array.isArray(advisories) || (!availability.advisories && advisories.length)
-    || advisories.some(a => !rideHazard(a?.hazard) || (a.distanceKm != null && !nonNegative(a.distanceKm)))) return false;
+    || advisories.some(a => !usable(a) || !rideHazard(a.hazard) || (a.distanceKm != null && !nonNegative(a.distanceKm)))) return false;
   if (availability.model) {
     const levels = nearestPressureLevels(flight.altitudeFt ?? 30000);
-    if (!model || !model.signal || model.signal !== modelSignal(model)
+    if (!usable(model) || !model.signal || model.signal !== modelSignal(model)
       || !Array.isArray(model.levels) || model.levels.length !== 2
       || !levels.every((level, i) => level.hpa === model.levels[i])) return false;
   } else if (model != null) return false;
@@ -245,7 +245,7 @@ export default function TakeoffCompanion() {
     return () => window.clearTimeout(timer);
   }, [outlook]);
 
-  const updateTurbulence = useCallback(async () => {
+  const updateTurbulence = useCallback(async function refreshOutlook() {
     const flight = turbulenceFlight.current;
     if (!flight) return;
     if (!currentFix(flight, callsign)) {
@@ -256,6 +256,12 @@ export default function TakeoffCompanion() {
     const request = new AbortController();
     outlookRequest.current = request;
     setOutlook("Checking");
+    // A newer aircraft poll must not extend the position used by this request or its result.
+    const remaining = MAX_AGE_MS - positionAgeMs(flight.seenSeconds, flight.receivedAt);
+    const timer = window.setTimeout(() => {
+      if (!request.signal.aborted) void refreshOutlook();
+    }, Math.max(0, Math.ceil(remaining)));
+    request.signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
     try {
       const params = new URLSearchParams({
         lat: flight.lat.toString(),

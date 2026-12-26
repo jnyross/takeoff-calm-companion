@@ -45,11 +45,13 @@ function forecastAt(weather: unknown, point: Point, levels: ReturnType<typeof ne
   const times = hourly.time?.map(timestamp) ?? [hour];
   const index = times.indexOf(hour);
   if (index < 0 || index !== times.lastIndexOf(hour)) return null;
+  // A conflicting time axis can hide a stronger signal in another field.
+  if (!times.every(Number.isFinite)
+    || Object.values(hourly).some(series => Array.isArray(series) && series.length !== times.length)) return null;
 
   const reading = (key: string, unit: string, max: number) => {
     const values = hourly[key];
     if (!Array.isArray(values) || (units?.[key] !== undefined && units[key] !== unit)) return null;
-    if (values.length !== times.length) return null;
     const value = values[index];
     return typeof value === "number" && value >= 0 && value <= max ? value : null;
   };
@@ -139,8 +141,8 @@ function nearbyAdvisories(payload: unknown, point: Point, now: number) {
     if (!usable(feature) || !usable(feature.properties)) continue;
     if (feature.type !== undefined && feature.type !== "Feature") continue;
     const properties = feature.properties;
-    const start = properties.validTimeFrom ?? properties.validFrom ?? properties.startTime;
-    const end = properties.validTimeTo ?? properties.validTo ?? properties.endTime;
+    const start = [properties.validTimeFrom, properties.validFrom, properties.startTime].find(t => t !== undefined);
+    const end = [properties.validTimeTo, properties.validTo, properties.endTime].find(t => t !== undefined);
     const validTo = end === undefined ? Infinity : timestamp(end);
     if (!(validTo > now)) continue;
     const validFrom = start === undefined ? -Infinity : timestamp(start);

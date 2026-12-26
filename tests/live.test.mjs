@@ -67,6 +67,8 @@ test("HTTP 200 errors, stale observations and invalid provider values cannot imp
     { model: { ...zero, status: " 403 " } },
     { model: { hourly: { time: [hour, hour], weather_code: [0, 95] } } },
     { model: { hourly: { time: [hour], cape: [0, 1500] } } },
+    { model: { hourly: { time: [hour], cape: [0], weather_code: [0, 95] } } },
+    { model: { hourly: { time: [hour, "invalid"], weather_code: [0, 95] } } },
     { reports: { error: "access denied", data: [] } },
     { reports: [{ turbInten: "unavailable", lat: 35, lon: 2 }] },
     { reports: [{ turbInten: "NEG", lat: 999, lon: 999 }] },
@@ -75,6 +77,7 @@ test("HTTP 200 errors, stale observations and invalid provider values cannot imp
     { advisories: { features: [{ properties: { error: "upstream unavailable" } }] } },
     { advisories: { features: [{ properties: { name: "unrelated metadata" } }] } },
     { advisories: { features: [{ properties: { hazard: "ICE", validTimeTo: 946684800 } }] } },
+    { advisories: { features: [{ properties: { hazard: "ICE", validTimeTo: null } }] } },
     { advisories: { features: [{ properties: { hazard: "TURB" }, geometry: { coordinates: [[999, 999]] } }] } },
     { model: { ...zero, error: true } },
     { model: { ...zero, latitude: -35, longitude: 2 } },
@@ -94,6 +97,48 @@ test("HTTP 200 errors, stale observations and invalid provider values cannot imp
     assert.equal(body.signal, null);
     assert.deepEqual(body.availability, unavailable);
   }
+});
+
+test("provider status lines cannot turn failed aircraft or weather lookups into usable data", async t => {
+  const query = new NextRequest("https://example.test/api/flight?callsign=TEST");
+  const ac = [{ flight: "TEST", lat: 35, lon: 2, seen_pos: 0 }];
+  for (const envelope of [
+    { status: "503 Service Unavailable" }, { status: "403 Forbidden" }, { status: " HTTP/1.1 429 Too Many Requests " },
+    { status: "HTTP/2 502 Bad Gateway" }, { status: "unavailable" }, { status: "Service Unavailable" },
+    { statusCode: "500 Internal Server Error" }, { status_code: 401 },
+    { httpStatus: "400 Bad Request" }, { http_status: 503 }, { httpStatusCode: 404 },
+    { code: 503, message: "Service Unavailable" }, { code: "403 Forbidden" }, { statusText: "Service Unavailable" },
+    { message: "HTTP/2 429 Too Many Requests" }, { message: "Service Unavailable" }
+  ]) {
+    const fetch = t.mock.method(globalThis, "fetch", () => Response.json({ ...envelope, ac }));
+    const aircraft = await flight(query);
+    fetch.mock.restore();
+    assert.equal(aircraft.status, 502, JSON.stringify(envelope));
+    assert.equal(aircraft.headers.get("cache-control"), "no-store");
+    const response = await weather(t, {
+      model: { ...envelope, hourly: { cape: [0] } },
+      reports: { ...envelope, data: [] },
+      advisories: { ...envelope, features: [] }
+    });
+    assert.equal(response.status, 503, JSON.stringify(envelope));
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const data = await response.json();
+    assert.equal(data.signal, null);
+    assert.deepEqual(data.availability, unavailable);
+  }
+  const valid = await (await weather(t, {
+    model: { status: 200, hourly: { cape: [0] } },
+    reports: { status: "success", code: 0, data: [] },
+    advisories: { status: "HTTP/1.1 200 OK", features: [] }
+  })).json();
+  assert.deepEqual(valid.availability, { model: true, reports: true, advisories: true });
+  assert.equal(valid.signal, "lower");
+  const partial = await (await weather(t, {
+    reports: { status: "403 Forbidden", data: [] },
+    advisories: polygon([[-5, 30], [9, 30], [9, 40], [-5, 40], [-5, 30]])
+  })).json();
+  assert.equal(partial.signal, "elevated");
+  assert.equal(partial.availability.reports, false);
 });
 
 function polygon(ring) {
@@ -272,9 +317,17 @@ test("a stalled model and malformed advisories do not hide a severe ride report"
 
 function captureTimeouts() {
   const timeouts = new Map();
-  window.setTimeout = (fn, ms) => { timeouts.set(ms, fn); return ms; };
-  window.clearTimeout = ms => timeouts.delete(ms);
-  return timeouts;
+  let id = 0;
+  window.setTimeout = (fn, ms) => { timeouts.set(++id, { fn, at: Date.now() + ms }); return id; };
+  window.clearTimeout = key => timeouts.delete(key);
+  return async () => {
+    for (const [key, { fn, at }] of timeouts) {
+      if (at <= Date.now()) {
+        timeouts.delete(key);
+        await act(async () => fn());
+      }
+    }
+  };
 }
 
 async function mount(t) {
@@ -328,6 +381,8 @@ test("the page rejects stale, mismatched and malformed replies and recovers with
   }
   for (const invalid of [
     () => failed,
+    () => Response.json({ ...zero, status: "503 Service Unavailable" }),
+    () => Response.json({ ...zero, model: { ...zero.model, status: "unavailable" } }),
     () => Response.json({ ...empty, version: undefined }),
     () => Response.json({ ...zero, position: undefined }),
     () => Response.json({ ...zero, model: { ...zero.model, cape: 999999 } }),
@@ -373,12 +428,12 @@ test("the cache and the rendered outlook expire with the evidence, including dur
     nearExpiry.push(await response.json());
   }
   const { api, toggle, refresh, badge } = await mount(t);
-  const timeouts = captureTimeouts();
+  const expire = captureTimeouts();
   api.outlook = () => Response.json(nearExpiry[0]);
   await toggle();
   assert.equal(badge(), "lower signal");
   now += 10000;
-  await act(async () => timeouts.get(10000)());
+  await expire();
   assert.equal(badge(), "Unavailable");
   now += 15000;
   for (const data of nearExpiry) {
@@ -476,19 +531,22 @@ test("aircraft identity and position age include elapsed time after receipt", as
   api.flight = () => Response.json({ ...fix, callsign: "OTHER" });
   await toggle();
   assert.equal(fetch.mock.callCount(), 1);
-  for (const overrides of [{ seenSeconds: 86400 }, { error: "denied" }, { seenSeconds: 105, receivedAt: now - 25000 }]) {
+  for (const overrides of [
+    { seenSeconds: 86400 }, { error: "denied" }, { status: "503 Service Unavailable" },
+    { seenSeconds: 105, receivedAt: now - 25000 }
+  ]) {
     api.flight = () => Response.json({ ...fix, ...overrides });
     await act(async () => timers.get(8000)());
     assert.equal(find(".network-state").textContent, "Not connected");
     assert.equal(badge(), "Unavailable");
   }
-  assert.equal(fetch.mock.callCount(), 4);
+  assert.equal(fetch.mock.callCount(), 5);
   api.flight = () => Response.json({ ...fix, seenSeconds: 105 });
   await act(async () => timers.get(8000)());
   assert.equal(badge(), "elevated signal");
   now += 25000;
   await refresh();
-  assert.equal(fetch.mock.callCount(), 6);
+  assert.equal(fetch.mock.callCount(), 7);
   assert.equal(badge(), "Unavailable");
   assert.equal(find(".network-state").textContent, "Not connected");
 });
@@ -498,7 +556,7 @@ test("expiring a position clears its outlook while a newer aircraft lookup can s
   t.mock.method(Date, "now", () => now);
   const { api, toggle, timers, badge, find } = await mount(t);
   const fresh = api.flight;
-  const timeouts = captureTimeouts();
+  const expire = captureTimeouts();
   api.flight = async () => Response.json({ ...await fresh().json(), seenSeconds: 110 });
   await toggle();
   assert.equal(badge(), "elevated signal");
@@ -507,13 +565,61 @@ test("expiring a position clears its outlook while a newer aircraft lookup can s
   now += 8000;
   await act(async () => { void timers.get(8000)(); });
   now += 2000;
-  await act(async () => timeouts.get(10000)());
+  await expire();
   assert.equal(badge(), "Unavailable");
   assert.equal(find(".network-state").textContent, "Not connected");
   await act(async () => pending.resolve(fresh()));
   assert.equal(badge(), "elevated signal");
   assert.equal(find(".network-state").textContent, "Connected");
 });
+
+for (const timing of ["before the next fix", "after the next fix", "after expiry"]) {
+  test(`weather arriving ${timing} cannot outlive its own aircraft position`, async t => {
+    const start = Date.UTC(2026, 0, 1, 12, 30);
+    let now = start;
+    t.mock.method(Date, "now", () => now);
+    const advisories = polygon([[-5, 39.6], [9, 39.6], [9, 45], [-5, 45], [-5, 39.6]]);
+    const distant = await weather(t, { advisories });
+    const nearby = await weather(t, { advisories }, new NextRequest(
+      "https://example.test/api/turbulence?lat=35.22&lon=2&altitudeFt=30500"
+    ));
+    const { api, fetch, toggle, timers, badge, find } = await mount(t);
+    const expire = captureTimeouts();
+    const first = Promise.withResolvers();
+    const next = Promise.withResolvers();
+    const lookups = () => fetch.mock.calls.filter(call => call.arguments[0].startsWith("/api/turbulence"));
+    const fix = await api.flight().json();
+    api.flight = () => Response.json({ ...fix, seenSeconds: 110 });
+    api.outlook = () => first.promise;
+    await toggle();
+    if (timing === "before the next fix") await act(async () => first.resolve(distant));
+    now = start + 8000;
+    api.flight = () => Response.json({ ...fix, lat: 35.22, receivedAt: now });
+    api.outlook = () => next.promise;
+    await act(async () => timers.get(8000)());
+    now = start + 9000;
+    if (timing === "after the next fix") await act(async () => first.resolve(distant));
+    assert.equal(badge(), timing === "after expiry" ? "Checking" : "lower signal");
+    assert.equal(lookups().length, 1);
+    now = start + 10000;
+    await expire();
+    assert.equal(find(".network-state").textContent, "Connected");
+    assert.equal(badge(), "Checking");
+    assert.doesNotMatch(find(".turbulence-panel").textContent, /Updated|None nearby/);
+    assert.equal(lookups().length, 2);
+    assert.match(lookups()[1].arguments[0], /lat=35\.22&/);
+    await act(async () => next.resolve(nearby));
+    if (timing === "after expiry") await act(async () => first.resolve(distant));
+    for (let poll = 2; poll <= 7; poll++) {
+      now = start + poll * 8000;
+      await act(async () => timers.get(8000)());
+      await expire();
+    }
+    assert.equal(lookups().length, 2);
+    assert.equal(badge(), "elevated signal");
+    assert.match(find(".source-grid").textContent, /TURB · 487 km/);
+  });
+}
 
 test("a replayed or expired aircraft fix cannot start another weather lookup", async t => {
   const { api, fetch, toggle, refresh, badge, timers } = await mount(t);
