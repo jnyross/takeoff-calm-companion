@@ -3,7 +3,11 @@
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Library from "./Library";
-import { comfortSignal, nearestPressureLevels, reportRank, rideHazard, type Signal } from "./outlook";
+import { MAX_AGE_MS, normaliseCallsign, positionAgeMs, usable, validAltitude, validPoint } from "./live";
+import {
+  comfortSignal, evidenceExpiry, modelSignal, nearestPressureLevels, OUTLOOK_VERSION,
+  reportRank, rideHazard, type Readings, type Signal
+} from "./outlook";
 
 type SensorValue = { value: number | null; quality: "good" | "weak" | "none"; updatedAt: number | null };
 type OrientationPermissionEvent = typeof DeviceOrientationEvent & { requestPermission?: () => Promise<"granted" | "denied"> };
@@ -22,27 +26,33 @@ type LiveFlight = MapPoint & {
   bankEstimateDeg: number | null;
 };
 type TurbulenceOutlook = {
+  version: number;
   signal: Signal;
   message: string;
   generatedAt: number;
-  position?: MapPoint & { altitudeFt: number };
-  model: null | { signal: Signal; shearKtPer1000Ft: number | null; cape: number | null; levels: number[]; note: string };
-  reports: Array<{ intensity: string; altitudeFt: number | null; distanceKm: number | null }>;
+  expiresAt: number;
+  position: MapPoint & { altitudeFt: number };
+  model: null | (Readings & { signal: Signal; levels: number[]; note: string });
+  reports: Array<{ intensity: string; altitudeFt: number | null; distanceKm: number | null; age: string }>;
   advisories: Array<{ hazard: string; name: string; validTo: string; distanceKm: number | null }>;
   availability: { model: boolean; reports: boolean; advisories: boolean };
 };
 
-function recentReply(time: number) {
-  // Allow one refresh interval plus one minute for cache age and clock skew.
-  return Number.isFinite(time) && Math.abs(Date.now() - time) <= 120000;
+function currentFix(flight: LiveFlight | null, callsign: string) {
+  return flight && usable(flight) && normaliseCallsign(flight.callsign) === normaliseCallsign(callsign)
+    && validPoint(flight.lat, flight.lon) && (flight.altitudeFt == null || validAltitude(flight.altitudeFt))
+    && positionAgeMs(flight.seenSeconds, flight.receivedAt) < MAX_AGE_MS;
 }
 
 function currentOutlook(data: TurbulenceOutlook | null, flight: LiveFlight) {
-  if (!data?.availability || "error" in data || !recentReply(data.generatedAt)
+  const now = Date.now();
+  if (!data?.availability || !usable(data) || data.version !== OUTLOOK_VERSION
+    || !Number.isFinite(data.generatedAt) || Math.abs(now - data.generatedAt) > MAX_AGE_MS
+    || !Number.isFinite(data.expiresAt) || data.expiresAt <= Math.max(now, data.generatedAt)
     || typeof data.message !== "string" || !data.message.trim()) return false;
   const { position, availability, reports, advisories, model } = data;
-  if (position !== undefined && (position?.lat !== flight.lat || position.lon !== flight.lon
-    || (flight.altitudeFt != null && position.altitudeFt !== flight.altitudeFt))) return false;
+  if (!position || position.lat !== flight.lat || position.lon !== flight.lon
+    || position.altitudeFt !== (flight.altitudeFt ?? 30000)) return false;
   const flags = [availability.model, availability.reports, availability.advisories];
   if (!flags.every(flag => typeof flag === "boolean") || !flags.some(Boolean)) return false;
   const nonNegative = (n: number) => Number.isFinite(n) && n >= 0;
@@ -52,13 +62,11 @@ function currentOutlook(data: TurbulenceOutlook | null, flight: LiveFlight) {
     || advisories.some(a => !rideHazard(a?.hazard) || (a.distanceKm != null && !nonNegative(a.distanceKm)))) return false;
   if (availability.model) {
     const levels = nearestPressureLevels(flight.altitudeFt ?? 30000);
-    if (!model || !["lower", "some", "elevated"].includes(model.signal)
-      || (model.shearKtPer1000Ft !== null && !nonNegative(model.shearKtPer1000Ft))
-      || (model.cape !== null && !nonNegative(model.cape))
+    if (!model || !model.signal || model.signal !== modelSignal(model)
       || !Array.isArray(model.levels) || model.levels.length !== 2
       || !levels.every((level, i) => level.hpa === model.levels[i])) return false;
   } else if (model != null) return false;
-  return data.signal === comfortSignal(model?.signal, reports, advisories);
+  return data.expiresAt <= evidenceExpiry(data) && data.signal === comfortSignal(model?.signal, reports, advisories);
 }
 
 const FlightMap = dynamic(() => import("./FlightMap"), { ssr: false });
@@ -205,7 +213,6 @@ export default function TakeoffCompanion() {
   }, []);
 
   const clearLive = useCallback((reason = "") => {
-    flightRequest.current?.abort();
     outlookRequest.current?.abort();
     previousLive.current = null;
     turbulenceFlight.current = null;
@@ -215,10 +222,33 @@ export default function TakeoffCompanion() {
     setOutlook(reason ? "Unavailable" : "Waiting");
   }, []);
 
+  // An expiring fix can have a newer lookup in flight. Only cancel that lookup on a session change.
+  function resetSession() {
+    flightRequest.current?.abort();
+    clearLive();
+  }
+
+  useEffect(() => {
+    if (!liveFlight) return;
+    const remaining = MAX_AGE_MS - positionAgeMs(liveFlight.seenSeconds, liveFlight.receivedAt);
+    const timer = window.setTimeout(() => {
+      if (turbulenceFlight.current === liveFlight) clearLive("Waiting for a current aircraft position.");
+    }, Math.max(0, remaining));
+    return () => window.clearTimeout(timer);
+  }, [liveFlight, clearLive]);
+
+  useEffect(() => {
+    if (typeof outlook === "string") return;
+    const timer = window.setTimeout(() => {
+      setOutlook(current => current === outlook ? "Unavailable" : current);
+    }, Math.max(0, outlook.expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [outlook]);
+
   const updateTurbulence = useCallback(async () => {
     const flight = turbulenceFlight.current;
     if (!flight) return;
-    if (!recentReply(flight.receivedAt)) {
+    if (!currentFix(flight, callsign)) {
       clearLive("Waiting for a current aircraft position.");
       return;
     }
@@ -230,17 +260,18 @@ export default function TakeoffCompanion() {
       const params = new URLSearchParams({
         lat: flight.lat.toString(),
         lon: flight.lon.toString(),
-        altitudeFt: (flight.altitudeFt ?? 30000).toString()
+        altitudeFt: (flight.altitudeFt ?? 30000).toString(),
+        v: String(OUTLOOK_VERSION)
       });
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(10000)]);
       const response = await fetch(`/api/turbulence?${params}`, { cache: "no-store", signal });
       const data = await response.json();
       if (request.signal.aborted) return;
-      setOutlook(response.ok && !signal.aborted && currentOutlook(data, flight) ? data : "Unavailable");
+      setOutlook(response.ok && !signal.aborted && currentFix(flight, callsign) && currentOutlook(data, flight) ? data : "Unavailable");
     } catch {
       if (!request.signal.aborted) setOutlook("Unavailable");
     }
-  }, [clearLive]);
+  }, [callsign, clearLive]);
 
   const updateExternalFlight = useCallback(async () => {
     flightRequest.current?.abort();
@@ -248,11 +279,10 @@ export default function TakeoffCompanion() {
     flightRequest.current = request;
     try {
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(7000)]);
-      const response = await fetch(`/api/flight?callsign=${encodeURIComponent(callsign)}`, { cache: "no-store", signal });
+      const response = await fetch(`/api/flight?callsign=${encodeURIComponent(callsign)}&v=${OUTLOOK_VERSION}`, { cache: "no-store", signal });
       const data = await response.json();
       if (request.signal.aborted) return;
-      if (!response.ok || signal.aborted || !recentReply(data?.receivedAt)
-        || !Number.isFinite(data?.lat) || Math.abs(data.lat) > 90 || !Number.isFinite(data.lon) || Math.abs(data.lon) > 180) {
+      if (!response.ok || signal.aborted || !currentFix(data, callsign)) {
         clearLive(typeof data?.error === "string" ? data.error : "Live aircraft data is unavailable.");
         return;
       }
@@ -279,7 +309,7 @@ export default function TakeoffCompanion() {
       turbulenceFlight.current = next;
       setLiveFlight(next);
       setTrackPoints(points => [...points, { lat: next.lat, lon: next.lon }].slice(-80));
-      const age = next.seenSeconds == null ? "" : ` · position ${Math.round(next.seenSeconds)}s old`;
+      const age = ` · position ${Math.round(positionAgeMs(next.seenSeconds, next.receivedAt) / 1000)}s old`;
       setExternalStatus(`Live ADS-B connected to ${next.callsign}${age}.`);
       if (firstFix) void updateTurbulence();
     } catch {
@@ -463,11 +493,11 @@ export default function TakeoffCompanion() {
         <div className="live-controls">
           <label htmlFor="callsign">Flight callsign<input id="callsign" value={callsign} onChange={event => {
             const next = event.target.value.toUpperCase();
-            if (externalEnabled && next !== callsign) clearLive();
+            if (externalEnabled && next !== callsign) resetSession();
             setCallsign(next);
           }} autoCapitalize="characters" /></label>
           <button onClick={() => {
-            clearLive();
+            resetSession();
             setExternalEnabled(!externalEnabled);
           }}>{externalEnabled ? "Stop live data" : "Use live aircraft data"}</button>
         </div>
@@ -507,7 +537,7 @@ export default function TakeoffCompanion() {
           <article>
             <span>WEATHER-MODEL SIGNAL</span>
             <strong>{turbulence?.model?.signal ?? (turbulence?.availability.model === false ? "Unavailable" : emptySource)}</strong>
-            <small>{turbulence?.model?.shearKtPer1000Ft == null ? "Upper-air wind and convection" : `${turbulence.model.shearKtPer1000Ft} kt/1,000 ft shear near FL${Math.round((liveFlight?.altitudeFt ?? 0) / 100)}`}</small>
+            <small>{turbulence?.model?.shearKtPer1000Ft == null ? "Upper-air wind and convection" : `${Math.round(turbulence.model.shearKtPer1000Ft * 10) / 10} kt/1,000 ft shear near FL${Math.round(turbulence.position.altitudeFt / 100)}`}</small>
           </article>
         </div>
         <div className="forecast-actions">

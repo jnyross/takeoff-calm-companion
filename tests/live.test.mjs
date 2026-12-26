@@ -13,13 +13,13 @@ const { module: { default: Page } } = await runnerImport("./app/page.tsx");
 const request = new NextRequest("https://example.test/api/turbulence?lat=35&lon=2&altitudeFt=30500");
 const unavailable = { model: false, reports: false, advisories: false };
 
-async function weather(t, { model, reports, advisories }) {
+async function weather(t, { model, reports, advisories }, query = request) {
   const fetch = t.mock.method(globalThis, "fetch", async url => {
     const data = url.includes("isigmet") ? advisories : url.includes("pirep") ? reports : model;
     return data === undefined ? new Response(null, { status: 503 }) : Response.json(data);
   });
   try {
-    const response = await GET(request);
+    const response = await GET(query);
     assert.equal(fetch.mock.callCount(), 3);
     for (const call of fetch.mock.calls) assert.equal(call.arguments[1].cache, "no-store");
     return response;
@@ -59,7 +59,14 @@ test("no usable weather source returns an uncacheable error without a comfort si
 
 test("HTTP 200 errors, stale observations and invalid provider values cannot imply a lower signal", async t => {
   const zero = { hourly: { cape: [0] } };
+  const hour = Date.UTC(2026, 0, 1, 12) / 1000;
+  t.mock.method(Date, "now", () => (hour + 1800) * 1000);
   const invalid = [
+    { reports: { status: "503", message: "Service unavailable", data: [] } },
+    { advisories: { status: 503, features: [] } },
+    { model: { ...zero, status: " 403 " } },
+    { model: { hourly: { time: [hour, hour], weather_code: [0, 95] } } },
+    { model: { hourly: { time: [hour], cape: [0, 1500] } } },
     { reports: { error: "access denied", data: [] } },
     { reports: [{ turbInten: "unavailable", lat: 35, lon: 2 }] },
     { reports: [{ turbInten: "NEG", lat: 999, lon: 999 }] },
@@ -86,6 +93,46 @@ test("HTTP 200 errors, stale observations and invalid provider values cannot imp
     const body = await response.json();
     assert.equal(body.signal, null);
     assert.deepEqual(body.availability, unavailable);
+  }
+});
+
+function polygon(ring) {
+  return { type: "FeatureCollection", features: [{
+    type: "Feature", properties: { hazard: "TURB" }, geometry: { type: "Polygon", coordinates: [ring] }
+  }] };
+}
+
+test("advisory distance includes interiors, boundaries and the short crossing of the antimeridian", async t => {
+  const rectangle = (west, east, south, north) => polygon([
+    [west, south], [east, south], [east, north], [west, north], [west, south]
+  ]);
+  const dateLine = rectangle(172, -172, 29, 41);
+  const fromKm = km => 35 + km / 6371 * 180 / Math.PI;
+  for (const [advisories, lon, km] of [
+    [rectangle(-5, 9, 30, 40), 2, 0],
+    [rectangle(-10, 14, 35, 44), 2, 0],
+    [rectangle(-10, 14, 39, 44), 2, 445],
+    [rectangle(-10, 14, fromKm(499.9), 44), 2, 500],
+    [rectangle(-10, 14, fromKm(500), 44), 2, 500],
+    [rectangle(-10, 14, fromKm(500.1), 44), 2, null],
+    [rectangle(10, 12, 30, 40), 2, null],
+    [dateLine, 179, 0], [dateLine, -179, 0], [dateLine, 2, null]
+  ]) {
+    const query = new NextRequest(`https://example.test/api/turbulence?lat=35&lon=${lon}&altitudeFt=30500`);
+    const response = await weather(t, { advisories }, query);
+    const data = await response.json();
+    assert.equal(data.signal, km === null ? "lower" : "elevated", JSON.stringify({ advisories, lon }));
+    assert.equal(data.advisories[0]?.distanceKm ?? null, km);
+  }
+});
+
+test("a broken polygon never supplies an all-clear or hides another source", async t => {
+  for (const ring of [[[10, 30]], [[0, 0], [1, 0], [1, 1], [0, 1]], [[0, 0], [1, 0], [2, 0], [0, 0]]]) {
+    const advisories = polygon(ring);
+    assert.equal((await weather(t, { advisories })).status, 503);
+    const partial = await (await weather(t, { advisories, reports: [{ tbInt1: "SEV" }] })).json();
+    assert.equal(partial.availability.advisories, false);
+    assert.equal(partial.signal, "elevated");
   }
 });
 
@@ -127,6 +174,7 @@ test("score both reported layers and all rows before limiting the displayed repo
 });
 
 test("real zeroes and valid empty report and advisory lists remain available", async t => {
+  t.mock.method(Date, "now", () => Date.UTC(2026, 0, 1, 12, 30));
   t.mock.method(globalThis, "fetch", async url => {
     if (url.includes("isigmet")) return Response.json({ features: [] });
     if (url.includes("pirep")) return Response.json([]);
@@ -146,7 +194,7 @@ test("real zeroes and valid empty report and advisory lists remain available", a
 
 test("a missing aircraft cannot reuse a cached successful lookup", async t => {
   const query = new NextRequest("https://example.test/api/flight?callsign=TEST");
-  let ac = [{ flight: "TEST", lat: 35, lon: 2 }];
+  let ac = [{ flight: "TEST", lat: 35, lon: 2, seen_pos: 0 }];
   const fetch = t.mock.method(globalThis, "fetch", () => Response.json({ ac }));
   const found = await flight(query);
   assert.equal(found.status, 200);
@@ -156,6 +204,34 @@ test("a missing aircraft cannot reuse a cached successful lookup", async t => {
   assert.equal(lost.status, 404);
   assert.equal(lost.headers.get("cache-control"), "no-store");
   assert.equal(fetch.mock.calls[1].arguments[1].cache, "no-store");
+});
+
+test("select a fresh matching aircraft and reject errors, stale or invalid fixes without caching", async t => {
+  const now = Date.UTC(2026, 0, 1, 12, 30);
+  t.mock.method(Date, "now", () => now);
+  const query = new NextRequest("https://example.test/api/flight?callsign=ba584");
+  const fix = { flight: "BAW584  ", lat: 0, lon: 0, alt_baro: 0, gs: 0, seen_pos: 0 };
+  const wrong = { ...fix, flight: "BAW999" };
+  const stale = { ...fix, seen_pos: 86400, seen: 1 };
+  let payload = { ac: [null, wrong, stale, fix] };
+  t.mock.method(globalThis, "fetch", () => Response.json(payload));
+  const found = await (await flight(query)).json();
+  assert.equal(found.callsign, "BAW584");
+  assert.deepEqual([found.seenSeconds, found.altitudeFt, found.groundSpeedKt, found.lat, found.lon], [0, 0, 0, 0, 0]);
+  payload = { ac: [{ ...fix, seen_pos: 108 }], now: now / 1000 - 10 };
+  assert.match((await flight(query)).headers.get("cache-control"), /max-age=2, s-maxage=2/);
+  for (payload of [
+    { ac: [wrong] }, { ac: [stale] }, { ac: [{ ...fix, lat: 999 }] }, { ac: [{ ...fix, seen_pos: -1 }] },
+    { ac: [{ ...fix, alt_baro: 999999 }] },
+    { ac: [{ ...fix, flight: "" }] }, { ac: [{ ...fix, seen_pos: null, seen: 1 }] },
+    { ac: [{ ...fix, seen_pos: 110 }], now: now - 10000 },
+    { ac: [fix], error: "access denied" }, { ac: [fix], status: "503" }, { ac: [fix], now: 946684800 }
+  ]) {
+    const response = await flight(query);
+    assert.ok(!response.ok, JSON.stringify(payload));
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal((await response.json()).lat, undefined);
+  }
 });
 
 test("the offline cache handles the page and bypasses both live APIs", async () => {
@@ -194,7 +270,15 @@ test("a stalled model and malformed advisories do not hide a severe ride report"
   assert.equal(body.signal, "elevated");
 });
 
+function captureTimeouts() {
+  const timeouts = new Map();
+  window.setTimeout = (fn, ms) => { timeouts.set(ms, fn); return ms; };
+  window.clearTimeout = ms => timeouts.delete(ms);
+  return timeouts;
+}
+
 async function mount(t) {
+  const severe = await (await weather(t, { reports: [{ tbInt1: "SEV" }] })).json();
   const window = new Window();
   const document = window.document;
   Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -211,11 +295,8 @@ async function mount(t) {
   window.setInterval = (fn, ms) => { timers.set(ms, fn); return ms; };
   window.clearInterval = ms => timers.delete(ms);
   const api = {
-    flight: () => Response.json({ callsign: "TEST", lat: 35, lon: 2, altitudeFt: 30500, groundSpeedKt: 360, receivedAt: Date.now() }),
-    outlook: () => Response.json({
-      signal: "elevated", message: "Recent report", generatedAt: Date.now(),
-      availability: { ...unavailable, reports: true }, reports: [{ intensity: "SEV" }], advisories: [], model: null
-    })
+    flight: () => Response.json({ callsign: "BAW584", lat: 35, lon: 2, altitudeFt: 30500, groundSpeedKt: 360, seenSeconds: 0, receivedAt: Date.now() }),
+    outlook: () => Response.json({ ...severe, message: "Recent report" })
   };
   const fetch = t.mock.method(globalThis, "fetch", async url => url.startsWith("/api/flight?") ? api.flight() : api.outlook());
   await act(async () => root.render(createElement(Page)));
@@ -228,17 +309,30 @@ async function mount(t) {
 }
 
 test("the page rejects stale, mismatched and malformed replies and recovers with actual API results", async t => {
+  t.mock.method(Date, "now", () => Date.UTC(2026, 0, 1, 12, 30));
   const model = { hourly: { cape: [0] } };
   const zero = await (await weather(t, { model })).json();
   const empty = await (await weather(t, { reports: { data: [] }, advisories: { features: [] } })).json();
+  const showers = await (await weather(t, { model: { hourly: { showers: [0] } } })).json();
+  const thunder = await (await weather(t, { model: { hourly: { weather_code: [95] } } })).json();
   const failed = await weather(t, { reports: { error: true, data: [] } });
   const severe = await weather(t, { model, reports: [...Array(100).fill({ tbInt1: "NEG" }), { tbInt1: "SEV" }] });
   const { api, toggle, refresh, badge, find } = await mount(t);
   api.outlook = () => Response.json(zero);
   await toggle();
   assert.equal(badge(), "lower signal");
+  for (const [data, signal] of [[showers, "lower"], [thunder, "some"]]) {
+    api.outlook = () => Response.json(data);
+    await refresh();
+    assert.equal(badge(), signal + " signal");
+  }
   for (const invalid of [
     () => failed,
+    () => Response.json({ ...empty, version: undefined }),
+    () => Response.json({ ...zero, position: undefined }),
+    () => Response.json({ ...zero, model: { ...zero.model, cape: 999999 } }),
+    () => Response.json({ ...zero, model: { ...zero.model, cape: 1500 } }),
+    () => Response.json({ ...empty, reports: [{ intensity: "NEG", age: "2000-01-01T00:00:00Z" }] }),
     () => Response.json({ ...zero, generatedAt: Date.UTC(2000, 0, 1) }),
     () => Response.json({ ...zero, position: { ...zero.position, lat: -35 } }),
     () => Response.json({ ...zero, model: false }),
@@ -261,6 +355,37 @@ test("the page rejects stale, mismatched and malformed replies and recovers with
   await refresh();
   assert.equal(badge(), "elevated signal");
   assert.match(find(".source-grid").textContent, /SEV/);
+});
+
+test("the cache and the rendered outlook expire with the evidence, including during display", async t => {
+  const start = Date.UTC(2026, 0, 1, 12, 59, 50);
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const nearExpiry = [];
+  for (const sources of [
+    { reports: [{ tbInt1: "NEG", obsTime: start / 1000 - 10790 }] },
+    { advisories: { features: [{ properties: { hazard: "TURB", validTimeTo: start / 1000 + 10 } }] } },
+    { model: { hourly: { time: ["2026-01-01T12:00"], cape: [0] } } }
+  ]) {
+    const response = await weather(t, sources);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("cache-control"), /max-age=10, s-maxage=10, must-revalidate/);
+    nearExpiry.push(await response.json());
+  }
+  const { api, toggle, refresh, badge } = await mount(t);
+  const timeouts = captureTimeouts();
+  api.outlook = () => Response.json(nearExpiry[0]);
+  await toggle();
+  assert.equal(badge(), "lower signal");
+  now += 10000;
+  await act(async () => timeouts.get(10000)());
+  assert.equal(badge(), "Unavailable");
+  now += 15000;
+  for (const data of nearExpiry) {
+    api.outlook = () => Response.json(data);
+    await refresh();
+    assert.equal(badge(), "Unavailable");
+  }
 });
 
 test("the rendered outlook clears old signals on 503, offline fetch and a legacy all-false success", async t => {
@@ -330,7 +455,7 @@ test("changing callsigns discards both late aircraft and late weather responses"
   api.outlook = () => oldWeather.promise;
   await refresh();
   await act(async () => { void timers.get(8000)(); });
-  api.flight = () => Response.json({ callsign: "NEW", lat: 5, lon: 6, receivedAt: Date.now() });
+  api.flight = () => Response.json({ callsign: "NEW", lat: 5, lon: 6, seenSeconds: 0, receivedAt: Date.now() });
   api.outlook = () => Response.json({}, { status: 503 });
   await act(async () => {
     const input = find("#callsign");
@@ -341,6 +466,53 @@ test("changing callsigns discards both late aircraft and late weather responses"
   assert.equal(badge(), "Unavailable");
   assert.match(find(".live-panel .external-status").textContent, /NEW/);
   assert.match(fetch.mock.calls.at(-1).arguments[0], /lat=5&lon=6/);
+});
+
+test("aircraft identity and position age include elapsed time after receipt", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { api, fetch, toggle, refresh, badge, timers, find } = await mount(t);
+  const fix = await api.flight().json();
+  api.flight = () => Response.json({ ...fix, callsign: "OTHER" });
+  await toggle();
+  assert.equal(fetch.mock.callCount(), 1);
+  for (const overrides of [{ seenSeconds: 86400 }, { error: "denied" }, { seenSeconds: 105, receivedAt: now - 25000 }]) {
+    api.flight = () => Response.json({ ...fix, ...overrides });
+    await act(async () => timers.get(8000)());
+    assert.equal(find(".network-state").textContent, "Not connected");
+    assert.equal(badge(), "Unavailable");
+  }
+  assert.equal(fetch.mock.callCount(), 4);
+  api.flight = () => Response.json({ ...fix, seenSeconds: 105 });
+  await act(async () => timers.get(8000)());
+  assert.equal(badge(), "elevated signal");
+  now += 25000;
+  await refresh();
+  assert.equal(fetch.mock.callCount(), 6);
+  assert.equal(badge(), "Unavailable");
+  assert.equal(find(".network-state").textContent, "Not connected");
+});
+
+test("expiring a position clears its outlook while a newer aircraft lookup can still finish", async t => {
+  let now = Date.UTC(2026, 0, 1, 12, 30);
+  t.mock.method(Date, "now", () => now);
+  const { api, toggle, timers, badge, find } = await mount(t);
+  const fresh = api.flight;
+  const timeouts = captureTimeouts();
+  api.flight = async () => Response.json({ ...await fresh().json(), seenSeconds: 110 });
+  await toggle();
+  assert.equal(badge(), "elevated signal");
+  const pending = Promise.withResolvers();
+  api.flight = () => pending.promise;
+  now += 8000;
+  await act(async () => { void timers.get(8000)(); });
+  now += 2000;
+  await act(async () => timeouts.get(10000)());
+  assert.equal(badge(), "Unavailable");
+  assert.equal(find(".network-state").textContent, "Not connected");
+  await act(async () => pending.resolve(fresh()));
+  assert.equal(badge(), "elevated signal");
+  assert.equal(find(".network-state").textContent, "Connected");
 });
 
 test("a replayed or expired aircraft fix cannot start another weather lookup", async t => {
