@@ -3,6 +3,7 @@
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Library from "./Library";
+import { comfortSignal, nearestPressureLevels, reportRank, rideHazard, type Signal } from "./outlook";
 
 type SensorValue = { value: number | null; quality: "good" | "weak" | "none"; updatedAt: number | null };
 type OrientationPermissionEvent = typeof DeviceOrientationEvent & { requestPermission?: () => Promise<"granted" | "denied"> };
@@ -21,14 +22,44 @@ type LiveFlight = MapPoint & {
   bankEstimateDeg: number | null;
 };
 type TurbulenceOutlook = {
-  signal: "lower" | "some" | "elevated";
+  signal: Signal;
   message: string;
   generatedAt: number;
-  model: null | { signal: "lower" | "some" | "elevated"; shearKtPer1000Ft: number | null; cape: number | null; levels: number[]; note: string };
+  position?: MapPoint & { altitudeFt: number };
+  model: null | { signal: Signal; shearKtPer1000Ft: number | null; cape: number | null; levels: number[]; note: string };
   reports: Array<{ intensity: string; altitudeFt: number | null; distanceKm: number | null }>;
   advisories: Array<{ hazard: string; name: string; validTo: string; distanceKm: number | null }>;
   availability: { model: boolean; reports: boolean; advisories: boolean };
 };
+
+function recentReply(time: number) {
+  // Allow one refresh interval plus one minute for cache age and clock skew.
+  return Number.isFinite(time) && Math.abs(Date.now() - time) <= 120000;
+}
+
+function currentOutlook(data: TurbulenceOutlook | null, flight: LiveFlight) {
+  if (!data?.availability || "error" in data || !recentReply(data.generatedAt)
+    || typeof data.message !== "string" || !data.message.trim()) return false;
+  const { position, availability, reports, advisories, model } = data;
+  if (position !== undefined && (position?.lat !== flight.lat || position.lon !== flight.lon
+    || (flight.altitudeFt != null && position.altitudeFt !== flight.altitudeFt))) return false;
+  const flags = [availability.model, availability.reports, availability.advisories];
+  if (!flags.every(flag => typeof flag === "boolean") || !flags.some(Boolean)) return false;
+  const nonNegative = (n: number) => Number.isFinite(n) && n >= 0;
+  if (!Array.isArray(reports) || (!availability.reports && reports.length)
+    || reports.some(r => reportRank(r?.intensity) < 0 || (r.distanceKm != null && !nonNegative(r.distanceKm)))) return false;
+  if (!Array.isArray(advisories) || (!availability.advisories && advisories.length)
+    || advisories.some(a => !rideHazard(a?.hazard) || (a.distanceKm != null && !nonNegative(a.distanceKm)))) return false;
+  if (availability.model) {
+    const levels = nearestPressureLevels(flight.altitudeFt ?? 30000);
+    if (!model || !["lower", "some", "elevated"].includes(model.signal)
+      || (model.shearKtPer1000Ft !== null && !nonNegative(model.shearKtPer1000Ft))
+      || (model.cape !== null && !nonNegative(model.cape))
+      || !Array.isArray(model.levels) || model.levels.length !== 2
+      || !levels.every((level, i) => level.hpa === model.levels[i])) return false;
+  } else if (model != null) return false;
+  return data.signal === comfortSignal(model?.signal, reports, advisories);
+}
 
 const FlightMap = dynamic(() => import("./FlightMap"), { ssr: false });
 
@@ -187,6 +218,10 @@ export default function TakeoffCompanion() {
   const updateTurbulence = useCallback(async () => {
     const flight = turbulenceFlight.current;
     if (!flight) return;
+    if (!recentReply(flight.receivedAt)) {
+      clearLive("Waiting for a current aircraft position.");
+      return;
+    }
     outlookRequest.current?.abort();
     const request = new AbortController();
     outlookRequest.current = request;
@@ -197,36 +232,27 @@ export default function TakeoffCompanion() {
         lon: flight.lon.toString(),
         altitudeFt: (flight.altitudeFt ?? 30000).toString()
       });
-      const response = await fetch(`/api/turbulence?${params}`, {
-        cache: "no-store", signal: AbortSignal.any([request.signal, AbortSignal.timeout(10000)])
-      });
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(10000)]);
+      const response = await fetch(`/api/turbulence?${params}`, { cache: "no-store", signal });
       const data = await response.json();
       if (request.signal.aborted) return;
-      const sources = data?.availability;
-      const hasSource = sources?.reports === true || sources?.advisories === true || (sources?.model === true && data.model != null);
-      if (!response.ok || !hasSource
-        || !["lower", "some", "elevated"].includes(data.signal) || !Number.isFinite(data.generatedAt)
-        || typeof data.message !== "string" || !Array.isArray(data.reports) || !Array.isArray(data.advisories)) {
-        setOutlook("Unavailable");
-        return;
-      }
-      setOutlook(data);
+      setOutlook(response.ok && !signal.aborted && currentOutlook(data, flight) ? data : "Unavailable");
     } catch {
       if (!request.signal.aborted) setOutlook("Unavailable");
     }
-  }, []);
+  }, [clearLive]);
 
   const updateExternalFlight = useCallback(async () => {
     flightRequest.current?.abort();
     const request = new AbortController();
     flightRequest.current = request;
     try {
-      const response = await fetch(`/api/flight?callsign=${encodeURIComponent(callsign)}`, {
-        cache: "no-store", signal: AbortSignal.any([request.signal, AbortSignal.timeout(7000)])
-      });
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(7000)]);
+      const response = await fetch(`/api/flight?callsign=${encodeURIComponent(callsign)}`, { cache: "no-store", signal });
       const data = await response.json();
       if (request.signal.aborted) return;
-      if (!response.ok || !Number.isFinite(data?.lat) || !Number.isFinite(data?.lon)) {
+      if (!response.ok || signal.aborted || !recentReply(data?.receivedAt)
+        || !Number.isFinite(data?.lat) || Math.abs(data.lat) > 90 || !Number.isFinite(data.lon) || Math.abs(data.lon) > 180) {
         clearLive(typeof data?.error === "string" ? data.error : "Live aircraft data is unavailable.");
         return;
       }
